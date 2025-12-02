@@ -143,6 +143,30 @@ class SVMDevice:
     read_option: str = ""
     write_option: str = ""
     submirrors: List[SVMSubmirror] = field(default_factory=list)
+    usage: str = ""  # e.g., "swap", "dump", "filesystem: /", "raw"
+    usage_details: str = ""  # Additional details about usage
+
+
+@dataclass
+class SVMReplica:
+    """SVM state database replica (metadb)"""
+    device: str  # e.g., /dev/dsk/c0t0d0s7
+    flags: str = ""  # e.g., "a m  p  luo" (active, master, powered, locator, unknown, ok)
+    first_block: int = 0
+    block_count: int = 0
+    is_active: bool = False
+    is_master: bool = False
+
+
+@dataclass
+class FilesystemUsage:
+    """Filesystem disk space usage from df"""
+    filesystem: str  # device name
+    size_kb: int = 0
+    used_kb: int = 0
+    avail_kb: int = 0
+    capacity_pct: int = 0
+    mount_point: str = ""
 
 
 @dataclass
@@ -163,13 +187,18 @@ class Filesystem:
     # Physical components
     physical_disks: List[str] = field(default_factory=list)
 
+    # Disk space usage
+    usage: Optional[FilesystemUsage] = None
+
 
 @dataclass
 class StorageTopology:
     """Complete storage topology mapping"""
     filesystems: List[Filesystem] = field(default_factory=list)
     svm_devices: List[SVMDevice] = field(default_factory=list)
+    svm_replicas: List[SVMReplica] = field(default_factory=list)
     vxvm_disk_groups: List[VxVMDiskGroup] = field(default_factory=list)
+    filesystem_usage: List[FilesystemUsage] = field(default_factory=list)
 
 
 @dataclass
@@ -437,41 +466,76 @@ class ExplorerParser:
     def _parse_metastat_detailed(self, verbatim: str) -> List[SVMDevice]:
         """Parse metastat -t detailed output"""
         devices = []
+        device_map = {}  # Map device name to SVMDevice object
         current_device = None
         current_submirror = None
 
         for line in verbatim.split('\n'):
-            line = line.strip()
-            if not line:
+            if not line.strip():
                 continue
 
-            # Match device line: d1: Mirror
-            if ':' in line and not line.startswith(' '):
-                parts = line.split(':')
+            # Check if line is indented (starts with space/tab) BEFORE stripping
+            is_indented = line.startswith(' ') or line.startswith('\t')
+            line = line.strip()
+
+            # Match non-indented lines with colons (device or submirror definitions)
+            if ':' in line and not is_indented:
+                parts = line.split(':', 1)
                 if len(parts) >= 2:
                     device_name = parts[0].strip()
-                    device_type = parts[1].strip().lower()
-                    current_device = SVMDevice(name=device_name, type=device_type)
-                    devices.append(current_device)
-                    current_submirror = None
+                    device_type_full = parts[1].strip()
 
-            # Match submirror line: Submirror 0: d11
-            elif 'Submirror' in line and current_device:
+                    # Check if this is a submirror detail section: "d11: Submirror of d1"
+                    if 'submirror of' in device_type_full.lower():
+                        submirror_name = device_name
+                        # Extract parent device name
+                        match = re.search(r'submirror of\s+(\S+)', device_type_full, re.IGNORECASE)
+                        if match:
+                            parent_name = match.group(1)
+                            # Find the parent device and the submirror within it
+                            parent_device = device_map.get(parent_name)
+                            if parent_device:
+                                current_device = parent_device
+                                # Find the existing submirror by name
+                                current_submirror = next(
+                                    (sm for sm in parent_device.submirrors if sm.name == submirror_name),
+                                    None
+                                )
+                                # If not found, create it
+                                if not current_submirror:
+                                    current_submirror = SVMSubmirror(name=submirror_name, parent=parent_name)
+                                    parent_device.submirrors.append(current_submirror)
+
+                    # Main device line: "d1: Mirror"
+                    elif device_name.startswith('d') and len(device_name) > 1 and device_name[1].isdigit():
+                        device_type = device_type_full.lower()
+                        current_device = SVMDevice(name=device_name, type=device_type)
+                        devices.append(current_device)
+                        device_map[device_name] = current_device
+                        current_submirror = None
+
+            # Match submirror reference line: "Submirror 0: d11" (indented)
+            elif is_indented and 'Submirror' in line and ':' in line and current_device:
                 match = re.search(r'Submirror\s+\d+:\s+(\S+)', line)
                 if match:
                     submirror_name = match.group(1)
-                    current_submirror = SVMSubmirror(name=submirror_name, parent=current_device.name)
-                    current_device.submirrors.append(current_submirror)
+                    # Check if this submirror already exists
+                    existing = next((sm for sm in current_device.submirrors if sm.name == submirror_name), None)
+                    if not existing:
+                        current_submirror = SVMSubmirror(name=submirror_name, parent=current_device.name)
+                        current_device.submirrors.append(current_submirror)
+                    else:
+                        current_submirror = existing
 
             # Match state line: State: Okay         Mon May 16 21:40:22 2011
-            elif 'State:' in line and current_submirror:
+            elif is_indented and 'State:' in line and current_submirror:
                 match = re.search(r'State:\s+(\S+)\s+(.*)', line)
                 if match:
                     current_submirror.state = match.group(1)
                     current_submirror.state_timestamp = match.group(2).strip()
 
             # Match size line: Size: 41945472 blocks (20 GB)
-            elif 'Size:' in line:
+            elif is_indented and 'Size:' in line:
                 match = re.search(r'Size:.*\(([^)]+)\)', line)
                 if match:
                     size = match.group(1)
@@ -480,16 +544,22 @@ class ExplorerParser:
                     elif current_device:
                         current_device.size = size
 
-            # Match read/write options
-            elif 'Read option:' in line and current_device:
+            # Match read/write options (device-level only, reset current_submirror)
+            elif is_indented and 'Read option:' in line and current_device:
+                current_submirror = None  # Device-level property
                 match = re.search(r'Read option:\s+(.+)', line)
                 if match:
                     current_device.read_option = match.group(1).strip()
 
-            elif 'Write option:' in line and current_device:
+            elif is_indented and 'Write option:' in line and current_device:
+                current_submirror = None  # Device-level property
                 match = re.search(r'Write option:\s+(.+)', line)
                 if match:
                     current_device.write_option = match.group(1).strip()
+
+            # Pass is also device-level
+            elif is_indented and 'Pass:' in line and current_device:
+                current_submirror = None  # Device-level property
 
             # Match device/slice line: c0t0d0s0       0 No    Okay        Yes
             elif current_submirror and re.match(r'c\d+t\d+d\d+s\d+', line):
@@ -514,34 +584,36 @@ class ExplorerParser:
         current_device = None
 
         for line in verbatim.split('\n'):
-            line = line.strip()
-            if not line:
+            if not line.strip():
                 continue
 
-            # Match device line: d1               m   20GB d11 d12
+            # Check if line starts with whitespace (submirror) or not (main device)
+            is_indented = line.startswith(' ') or line.startswith('\t')
+            line = line.strip()
             parts = line.split()
-            if len(parts) >= 2 and parts[0].startswith('d') and not parts[0].startswith('d1'):
-                # This is a main device
+
+            if not is_indented and len(parts) >= 2 and parts[0].startswith('d'):
+                # This is a main device line: d1               m   20GB d11 d12
                 device_name = parts[0]
                 device_type = parts[1] if len(parts) > 1 else ""
                 size = parts[2] if len(parts) > 2 else ""
 
                 # Map type codes
-                type_map = {'m': 'mirror', 's': 'stripe', 'r': 'raid5'}
+                type_map = {'m': 'mirror', 's': 'stripe', 'r': 'raid5', 't': 'trans'}
                 device_type_name = type_map.get(device_type, device_type)
 
                 current_device = SVMDevice(name=device_name, type=device_type_name, size=size)
                 devices.append(current_device)
 
-                # Submirrors are the remaining parts
+                # Submirrors are the remaining parts (e.g., d11 d12 in "d1 m 20GB d11 d12")
                 if len(parts) > 3:
                     for submirror_name in parts[3:]:
                         if submirror_name.startswith('d'):
                             submirror = SVMSubmirror(name=submirror_name, parent=device_name)
                             current_device.submirrors.append(submirror)
 
-            # Match submirror line:     d11          s   20GB c0t0d0s0
-            elif len(parts) >= 3 and parts[0].startswith('d') and current_device:
+            elif is_indented and len(parts) >= 3 and parts[0].startswith('d') and current_device:
+                # This is a submirror line:     d11          s   20GB c0t0d0s0
                 submirror_name = parts[0]
                 size = parts[2] if len(parts) > 2 else ""
                 slice_device = parts[3] if len(parts) > 3 else ""
@@ -565,6 +637,65 @@ class ExplorerParser:
                     submirror.slices.append(slice_obj)
 
         return devices
+
+    def parse_metadb(self) -> List[SVMReplica]:
+        """Parse SVM state database replicas (metadb)"""
+        replicas = []
+        content = self.read_file("EXPLORER_XPLR_lvm_cmd.txt")
+        if not content:
+            return replicas
+
+        sections = self.parse_sections(content)
+
+        # Find the metadb section
+        for section_name, section_content in sections.items():
+            if 'metadb' in section_content or 'Database Replicas' in section_name:
+                verbatim, _ = self.parse_verbatim_block(section_content)
+                if not verbatim:
+                    continue
+
+                # Parse metadb output
+                # Format:	flags		first blk	block count
+                #          a m  p  luo    	16		8192		/dev/dsk/c0t0d0s7
+                for line in verbatim.split('\n'):
+                    line = line.strip()
+                    if not line or 'flags' in line or 'first' in line:
+                        continue
+
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        # Extract flags (first part)
+                        flags = parts[0]
+
+                        # Try to find the device path (starts with /dev/)
+                        device = ""
+                        first_block = 0
+                        block_count = 0
+
+                        for i, part in enumerate(parts):
+                            if part.startswith('/dev/'):
+                                device = part
+                                # Previous two parts should be first_block and block_count
+                                if i >= 2:
+                                    try:
+                                        block_count = int(parts[i-1])
+                                        first_block = int(parts[i-2])
+                                    except ValueError:
+                                        pass
+                                break
+
+                        if device:
+                            replica = SVMReplica(
+                                device=device,
+                                flags=flags,
+                                first_block=first_block,
+                                block_count=block_count,
+                                is_active='a' in flags,
+                                is_master='m' in flags
+                            )
+                            replicas.append(replica)
+
+        return replicas
 
     def parse_vfstab(self) -> List[Filesystem]:
         """Parse /etc/vfstab for filesystem definitions"""
@@ -610,14 +741,178 @@ class ExplorerParser:
 
         return filesystems
 
+    def parse_swap_devices(self) -> Dict[str, str]:
+        """Parse swap -l output to find swap devices"""
+        swap_devices = {}  # device -> size info
+
+        # Look in cfg_z_global.txt for swap output
+        content = self.read_file("EXPLORER_XPLR_cfg_z_global.txt")
+        if not content:
+            return swap_devices
+
+        # Parse swap table
+        # Format: swapfile             dev  swaplo blocks   free
+        #         /dev/md/dsk/d2      85,2      16 67120880 67119312
+        in_swap_section = False
+        for line in content.split('\n'):
+            if 'swap files' in line.lower():
+                in_swap_section = True
+                continue
+            if in_swap_section:
+                if line.strip().startswith('/dev/'):
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        device = parts[0]
+                        blocks = parts[3] if len(parts) > 3 else ""
+                        swap_devices[device] = f"{blocks} blocks"
+                elif line.strip().startswith('*'):
+                    break  # End of swap section
+
+        return swap_devices
+
+    def parse_dump_device(self) -> Optional[str]:
+        """Parse dumpadm output to find dump device"""
+        # Try sysconfig/dumpadm.out file
+        dumpadm_file = self.bundle_path / "sysconfig" / "dumpadm.out"
+        if not dumpadm_file.exists():
+            return None
+
+        try:
+            with open(dumpadm_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+                # Format: Dump device: /dev/dsk/c0t0d0s1 (dedicated)
+                match = re.search(r'Dump device:\s+(\S+)', content)
+                if match:
+                    return match.group(1)
+        except Exception:
+            pass
+
+        return None
+
+    def parse_mnttab(self) -> Dict[str, str]:
+        """Parse /etc/mnttab to find currently mounted devices"""
+        mounted_devices = {}  # device -> mount_point
+
+        mnttab_file = self.bundle_path / "etc" / "mnttab"
+        if not mnttab_file.exists():
+            return mounted_devices
+
+        try:
+            with open(mnttab_file, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        device = parts[0]
+                        mount_point = parts[1]
+                        if device.startswith('/dev/'):
+                            mounted_devices[device] = mount_point
+        except Exception:
+            pass
+
+        return mounted_devices
+
+    def parse_df(self) -> List[FilesystemUsage]:
+        """Parse df output for filesystem disk space usage"""
+        usage_list = []
+
+        # Try to find df output file in the bundle
+        # Look for df-kl.out (most common format with KB sizes)
+        df_files = self.bundle_path.glob("disks/df-kl.out")
+        df_file = None
+        for f in df_files:
+            df_file = f
+            break
+
+        if not df_file:
+            return usage_list
+
+        try:
+            with open(df_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+        except Exception:
+            return usage_list
+
+        # Parse df output
+        # Format: Filesystem            kbytes    used   avail capacity  Mounted on
+        #         /dev/md/dsk/d1       20655025 14112204 6336271    70%    /
+        for line in content.split('\n'):
+            line = line.strip()
+            if not line or line.startswith('Filesystem') or 'kbytes' in line:
+                continue
+
+            parts = line.split()
+            if len(parts) >= 6:
+                filesystem = parts[0]
+                mount_point = parts[5] if len(parts) > 5 else ""
+
+                # Only process real filesystems (skip pseudo filesystems)
+                if not filesystem.startswith('/dev/'):
+                    continue
+
+                try:
+                    size_kb = int(parts[1])
+                    used_kb = int(parts[2])
+                    avail_kb = int(parts[3])
+                    capacity_str = parts[4].rstrip('%')
+                    capacity_pct = int(capacity_str) if capacity_str.isdigit() else 0
+
+                    usage = FilesystemUsage(
+                        filesystem=filesystem,
+                        size_kb=size_kb,
+                        used_kb=used_kb,
+                        avail_kb=avail_kb,
+                        capacity_pct=capacity_pct,
+                        mount_point=mount_point
+                    )
+                    usage_list.append(usage)
+                except (ValueError, IndexError):
+                    continue
+
+        return usage_list
+
     def build_storage_topology(self, filesystems: List[Filesystem],
                                svm_devices: List[SVMDevice],
-                               vxvm_disk_groups: List[VxVMDiskGroup]) -> StorageTopology:
+                               svm_replicas: List[SVMReplica],
+                               vxvm_disk_groups: List[VxVMDiskGroup],
+                               filesystem_usage: List[FilesystemUsage]) -> StorageTopology:
         """Build complete storage topology by mapping filesystems to storage"""
+
+        # Parse additional device usage information
+        swap_devices = self.parse_swap_devices()
+        dump_device = self.parse_dump_device()
+        mounted_devices = self.parse_mnttab()
 
         # Build device name maps
         svm_map = {f"/dev/md/dsk/{dev.name}": dev for dev in svm_devices}
         svm_map.update({f"/dev/md/rdsk/{dev.name}": dev for dev in svm_devices})
+
+        # Build reverse map: SVM device -> filesystems using it
+        svm_to_fs_map = {dev.name: [] for dev in svm_devices}
+
+        # First pass: Identify SVM device usage from various sources
+        for device in svm_devices:
+            # Check if it's a swap device
+            swap_dev_path = f"/dev/md/dsk/{device.name}"
+            if swap_dev_path in swap_devices:
+                device.usage = "swap"
+                device.usage_details = swap_devices[swap_dev_path]
+
+            # Check if it's a dump device (could be raw slice, not likely metadevice but check anyway)
+            if dump_device and device.name in dump_device:
+                if device.usage:
+                    device.usage += ", dump"
+                else:
+                    device.usage = "dump"
+                device.usage_details = dump_device
+
+            # Check if mounted in mnttab
+            if swap_dev_path in mounted_devices:
+                mount_point = mounted_devices[swap_dev_path]
+                if device.usage:
+                    device.usage += f", filesystem"
+                else:
+                    device.usage = "filesystem"
+                device.usage_details = mount_point
 
         vxvm_volume_map = {}
         vxvm_dg_map = {}
@@ -627,11 +922,22 @@ class ExplorerParser:
                 vxvm_volume_map[f"/dev/vx/rdsk/{dg.name}/{vol.name}"] = (vol, dg)
             vxvm_dg_map[dg.name] = dg
 
+        # Build usage map by mount point and device
+        usage_by_mount = {u.mount_point: u for u in filesystem_usage}
+        usage_by_device = {u.filesystem: u for u in filesystem_usage}
+
         # Map filesystems to their storage backends
         for fs in filesystems:
             # Check if it's an SVM device
             if fs.device in svm_map:
                 fs.svm_device = svm_map[fs.device]
+                # Add to reverse map
+                if fs.svm_device and fs.svm_device.name in svm_to_fs_map:
+                    svm_to_fs_map[fs.svm_device.name].append(fs)
+                    # Update device usage with actual filesystem mount point
+                    if not fs.svm_device.usage or fs.svm_device.usage == "filesystem":
+                        fs.svm_device.usage = "filesystem"
+                        fs.svm_device.usage_details = fs.mount_point
                 # Collect physical disks
                 if fs.svm_device:
                     for submirror in fs.svm_device.submirrors:
@@ -650,13 +956,151 @@ class ExplorerParser:
                         # Extract disk name from device path if possible
                         fs.physical_disks.append(disk.da_name)
 
+            # Map disk usage to filesystem
+            if fs.mount_point in usage_by_mount:
+                fs.usage = usage_by_mount[fs.mount_point]
+            elif fs.device in usage_by_device:
+                fs.usage = usage_by_device[fs.device]
+
         topology = StorageTopology(
             filesystems=filesystems,
             svm_devices=svm_devices,
-            vxvm_disk_groups=vxvm_disk_groups
+            svm_replicas=svm_replicas,
+            vxvm_disk_groups=vxvm_disk_groups,
+            filesystem_usage=filesystem_usage
         )
 
+        # Store the SVM->FS mapping as a helper attribute (not in dataclass)
+        topology.svm_to_fs_map = svm_to_fs_map
+
         return topology
+
+    def generate_topology_visualization(self, topology: StorageTopology) -> str:
+        """Generate a text-based visualization of the storage topology"""
+        output = []
+        output.append("=" * 80)
+        output.append("STORAGE TOPOLOGY VISUALIZATION")
+        output.append("=" * 80)
+        output.append("")
+
+        # SVM Devices Section
+        if topology.svm_devices:
+            output.append("SVM (Solaris Volume Manager) Devices")
+            output.append("-" * 80)
+            for device in topology.svm_devices:
+                # Build title with usage
+                title = f"{device.name}: {device.type.upper()}"
+                if device.usage and device.usage_details:
+                    if device.usage == "filesystem":
+                        title = f"{device.usage_details} ({device.name}: {device.type.upper()})"
+                    else:
+                        title = f"{device.usage.upper()}: {device.usage_details} ({device.name}: {device.type.upper()})"
+                elif device.usage:
+                    title = f"{device.usage.upper()} ({device.name}: {device.type.upper()})"
+
+                output.append(f"\n{title}")
+                if device.size:
+                    output.append(f"  Size: {device.size}")
+                if device.read_option:
+                    output.append(f"  Read: {device.read_option}")
+                if device.write_option:
+                    output.append(f"  Write: {device.write_option}")
+
+                output.append(f"  Submirrors ({len(device.submirrors)}):")
+                for i, submirror in enumerate(device.submirrors, 1):
+                    prefix = "\u2514\u2500" if i == len(device.submirrors) else "\u251c\u2500"
+                    status = f"[{submirror.state}]" if submirror.state else "[Unknown]"
+                    output.append(f"    {prefix} {submirror.name} {status}")
+                    if submirror.size:
+                        output.append(f"       Size: {submirror.size}")
+                    if submirror.state_timestamp:
+                        output.append(f"       Last: {submirror.state_timestamp}")
+                    if submirror.slices:
+                        output.append(f"       Slices:")
+                        for slice in submirror.slices:
+                            slice_status = f"[{slice.state}]" if slice.state else ""
+                            output.append(f"         \u2022 {slice.device} \u2192 {slice.physical_disk} {slice_status}")
+            output.append("")
+
+        # SVM State Database Replicas
+        if topology.svm_replicas:
+            output.append("\nSVM State Database Replicas (metadb)")
+            output.append("-" * 80)
+            for replica in topology.svm_replicas:
+                status = []
+                if replica.is_active:
+                    status.append("ACTIVE")
+                if replica.is_master:
+                    status.append("MASTER")
+                status_str = ", ".join(status) if status else "INACTIVE"
+                output.append(f"  {replica.device}")
+                output.append(f"    Status: {status_str} | Flags: {replica.flags}")
+                output.append(f"    Blocks: {replica.first_block} - {replica.first_block + replica.block_count} ({replica.block_count} blocks)")
+            output.append("")
+
+        # VxVM Disk Groups
+        if topology.vxvm_disk_groups:
+            output.append("\nVxVM (Veritas Volume Manager) Disk Groups")
+            output.append("-" * 80)
+            for dg in topology.vxvm_disk_groups:
+                output.append(f"\n{dg.name} (ID: {dg.dgid})")
+                output.append(f"  Volumes: {len(dg.volumes)}, Disks: {len(dg.disks)}")
+                for vol in dg.volumes:
+                    output.append(f"    \u251c\u2500 Volume: {vol.name} ({vol.type}) - {vol.state}")
+                for disk in dg.disks:
+                    output.append(f"    \u2514\u2500 Disk: {disk.dm_name} ({disk.da_name}) - {disk.device_path}")
+            output.append("")
+
+        # Filesystem Mappings
+        if topology.filesystems:
+            output.append("\nFilesystem to Storage Mappings")
+            output.append("-" * 80)
+            for fs in topology.filesystems:
+                usage_str = ""
+                if fs.usage:
+                    size_gb = fs.usage.size_kb / 1024 / 1024
+                    used_gb = fs.usage.used_kb / 1024 / 1024
+                    usage_str = f" [{used_gb:.1f}GB / {size_gb:.1f}GB used ({fs.usage.capacity_pct}%)]"
+
+                output.append(f"\n{fs.mount_point}{usage_str}")
+                output.append(f"  Device: {fs.device} ({fs.fs_type})")
+
+                # Show SVM mapping
+                if fs.svm_device:
+                    output.append(f"  \u251c\u2500 SVM Device: {fs.svm_device.name} ({fs.svm_device.type})")
+                    for submirror in fs.svm_device.submirrors:
+                        output.append(f"    \u251c\u2500 Submirror: {submirror.name}")
+                        for slice in submirror.slices:
+                            output.append(f"      \u2514\u2500 Slice: {slice.device} on {slice.physical_disk}")
+
+                # Show VxVM mapping
+                elif fs.vxvm_volume:
+                    output.append(f"  \u251c\u2500 VxVM Volume: {fs.vxvm_volume.name}")
+                    output.append(f"    \u2514\u2500 Disk Group: {fs.vxvm_disk_group.name if fs.vxvm_disk_group else 'Unknown'}")
+
+                # Show physical disks
+                if fs.physical_disks:
+                    output.append(f"  \u2514\u2500 Physical Disks: {', '.join(fs.physical_disks)}")
+
+            output.append("")
+
+        # Filesystem Usage Summary
+        if topology.filesystem_usage:
+            output.append("\nFilesystem Disk Usage Summary")
+            output.append("-" * 80)
+            output.append(f"{'Filesystem':<40} {'Size':<12} {'Used':<12} {'Avail':<12} {'Capacity':<10} {'Mount Point':<20}")
+            output.append("-" * 80)
+            for usage in sorted(topology.filesystem_usage, key=lambda x: x.capacity_pct, reverse=True):
+                size_gb = usage.size_kb / 1024 / 1024
+                used_gb = usage.used_kb / 1024 / 1024
+                avail_gb = usage.avail_kb / 1024 / 1024
+                filesystem_short = usage.filesystem[-39:] if len(usage.filesystem) > 39 else usage.filesystem
+                mount_short = usage.mount_point[-19:] if len(usage.mount_point) > 19 else usage.mount_point
+                output.append(f"{filesystem_short:<40} {size_gb:>10.1f}G {used_gb:>10.1f}G {avail_gb:>10.1f}G {usage.capacity_pct:>8}% {mount_short:<20}")
+
+        output.append("")
+        output.append("=" * 80)
+        return "\n".join(output)
 
 
 class HealthAnalyzer:
@@ -875,7 +1319,7 @@ class HealthAnalyzer:
         # Build title
         title = f"Disk {analysis.device_name}: {analysis.total_events} Events"
         if analysis.wwn:
-            title += f" (WWN: {analysis.wwn[:16]}...)"
+            title += f" (WWN: {analysis.wwn})"
 
         # Build description
         event_summary = ", ".join([f"{count} {etype}" for etype, count in sorted(analysis.event_types.items())])
@@ -920,17 +1364,17 @@ class HealthAnalyzer:
             if hba.invalid_words > 0:
                 details.append(f"  Invalid Words: {hba.invalid_words}")
 
-        # Add sample events
-        details.append("=== Sample Events (latest 10) ===")
-        for event in analysis.events[-10:]:
-            details.append(f"  [{event.timestamp}] {event.event_type}: {event.message[:120]}")
+        # Add ALL events
+        details.append(f"=== All Events ({len(analysis.events)} total) ===")
+        for event in analysis.events:
+            details.append(f"  [{event.timestamp}] {event.event_type}: {event.message}")
 
         # Build affected components list
         affected = []
         if analysis.disk_groups:
             affected.extend([f"DG:{dg}" for dg in analysis.disk_groups])
         if analysis.volumes_using_disk:
-            affected.extend([f"Vol:{vol.name}" for vol in analysis.volumes_using_disk[:5]])
+            affected.extend([f"Vol:{vol.name}" for vol in analysis.volumes_using_disk])
 
         return HealthIssue(
             severity=analysis.severity,
@@ -1036,13 +1480,21 @@ class HealthAnalyzer:
         svm_devices = self.parser.parse_svm_configuration()
         print(f"  Found {len(svm_devices)} SVM device(s)")
 
+        print("Parsing SVM state database replicas...")
+        svm_replicas = self.parser.parse_metadb()
+        print(f"  Found {len(svm_replicas)} SVM replica(s)")
+
         print("Parsing filesystem mount points...")
         filesystems = self.parser.parse_vfstab()
         print(f"  Found {len(filesystems)} filesystem(s)")
 
+        print("Parsing filesystem disk usage...")
+        filesystem_usage = self.parser.parse_df()
+        print(f"  Found usage data for {len(filesystem_usage)} filesystem(s)")
+
         print("Building storage topology...")
         storage_topology = self.parser.build_storage_topology(
-            filesystems, svm_devices, self.vxvm_disk_groups
+            filesystems, svm_devices, svm_replicas, self.vxvm_disk_groups, filesystem_usage
         )
         print(f"  Mapped {len(storage_topology.filesystems)} filesystem(s) to storage")
 
@@ -1091,6 +1543,15 @@ def main():
         print("="*70)
         report = analyzer.analyze_all()
 
+        # Generate and save topology visualization
+        if report.storage_topology:
+            print("\nGenerating storage topology visualization...")
+            topology_viz = parser.generate_topology_visualization(report.storage_topology)
+            topology_file = Path(bundle_path).parent / "storage_topology.txt"
+            with open(topology_file, 'w', encoding='utf-8') as f:
+                f.write(topology_viz)
+            print(f"  Saved to: {topology_file}")
+
         # Display results
         print("\n" + "="*70)
         print("SYSTEM INFORMATION")
@@ -1108,7 +1569,7 @@ def main():
             print("STORAGE TOPOLOGY")
             print("="*70)
 
-            for fs in report.storage_topology.filesystems[:10]:  # Show first 10
+            for fs in report.storage_topology.filesystems:  # Show ALL filesystems
                 print(f"\nFilesystem: {fs.mount_point}")
                 print(f"  Device: {fs.device}")
                 print(f"  Type: {fs.fs_type}")
@@ -1139,23 +1600,20 @@ def main():
                     vol = fs.vxvm_volume
                     print(f"\n  Storage Stack (VxVM):")
                     print(f"    Volume: {vol.name}")
-                    print(f"    Type: {vol.vol_type}")
+                    print(f"    Type: {vol.type}")
                     print(f"    State: {vol.state}")
                     if fs.vxvm_disk_group:
                         dg = fs.vxvm_disk_group
                         print(f"    Disk Group: {dg.name}")
                         if dg.disks:
                             print(f"    Physical Disks:")
-                            for disk in dg.disks[:5]:  # Show first 5
+                            for disk in dg.disks:  # Show ALL disks
                                 print(f"      - {disk.dm_name} ({disk.da_name})")
                                 if disk.device_path:
                                     print(f"        Path: {disk.device_path}")
 
                 if fs.physical_disks:
-                    print(f"  Physical Disks: {', '.join(fs.physical_disks[:5])}")
-
-            if len(report.storage_topology.filesystems) > 10:
-                print(f"\n  ... and {len(report.storage_topology.filesystems) - 10} more filesystems")
+                    print(f"  Physical Disks: {', '.join(fs.physical_disks)}")
 
         print("\n" + "="*70)
         print(f"HEALTH ISSUES SUMMARY: {len(report.issues)} issue(s) found")
@@ -1178,16 +1636,14 @@ def main():
             print(f"    Category: {issue.category}")
             print(f"    {issue.description}")
             if issue.affected_components:
-                print(f"    Affected: {', '.join(issue.affected_components[:5])}")
+                print(f"    Affected: {', '.join(issue.affected_components)}")
             if issue.recommendation:
                 print(f"\n    RECOMMENDATION:")
                 print(f"    {issue.recommendation}")
             if issue.details and len(issue.details) > 0:
                 print(f"\n    DETAILS:")
-                for detail in issue.details[:30]:  # Limit details in console output
+                for detail in issue.details:  # Show ALL details
                     print(f"    {detail}")
-                if len(issue.details) > 30:
-                    print(f"    ... and {len(issue.details) - 30} more lines (see HTML report)")
 
         print("\n" + "="*70)
         print("Analysis complete! Run html_report_generator.py to create HTML report.")

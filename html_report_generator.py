@@ -292,6 +292,162 @@ class HTMLReportGenerator:
                 margin-bottom: 10px;
             }
 
+            /* Storage Topology Styles */
+            .topology-section {
+                margin-bottom: 30px;
+            }
+
+            .topology-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+                gap: 20px;
+                margin-top: 20px;
+            }
+
+            .topology-card {
+                background: #f8f9fa;
+                border-radius: 8px;
+                padding: 20px;
+                border-left: 4px solid #667eea;
+            }
+
+            .topology-card h4 {
+                color: #667eea;
+                margin-bottom: 15px;
+                font-size: 1.2em;
+            }
+
+            .fs-item {
+                background: white;
+                padding: 15px;
+                margin-bottom: 15px;
+                border-radius: 6px;
+                border-left: 3px solid #43e97b;
+            }
+
+            .fs-item.high-usage {
+                border-left-color: #f093fb;
+            }
+
+            .fs-item.critical-usage {
+                border-left-color: #fa709a;
+            }
+
+            .fs-header {
+                font-weight: 600;
+                color: #333;
+                margin-bottom: 8px;
+            }
+
+            .fs-detail {
+                font-size: 0.9em;
+                color: #666;
+                margin: 4px 0;
+            }
+
+            .fs-detail .label {
+                font-weight: 600;
+                color: #555;
+            }
+
+            .storage-tree {
+                margin-left: 15px;
+                font-family: 'Courier New', monospace;
+                font-size: 0.85em;
+                color: #555;
+                line-height: 1.6;
+            }
+
+            .usage-bar {
+                width: 100%;
+                height: 20px;
+                background: #e0e0e0;
+                border-radius: 10px;
+                overflow: hidden;
+                margin-top: 8px;
+            }
+
+            .usage-fill {
+                height: 100%;
+                background: linear-gradient(90deg, #43e97b 0%, #38f9d7 100%);
+                transition: width 0.3s;
+            }
+
+            .usage-fill.high {
+                background: linear-gradient(90deg, #f093fb 0%, #f5576c 100%);
+            }
+
+            .usage-fill.critical {
+                background: linear-gradient(90deg, #fa709a 0%, #fee140 100%);
+            }
+
+            /* SVM Status Indicators */
+            .svm-device {
+                background: white;
+                padding: 15px;
+                margin-bottom: 15px;
+                border-radius: 6px;
+                border-left: 4px solid #43e97b;
+            }
+
+            .svm-device.warning {
+                border-left-color: #f093fb;
+            }
+
+            .svm-device.critical {
+                border-left-color: #fa709a;
+            }
+
+            .status-badge {
+                display: inline-block;
+                padding: 3px 8px;
+                border-radius: 4px;
+                font-size: 0.85em;
+                font-weight: 600;
+                margin-left: 8px;
+            }
+
+            .status-ok {
+                background: #d4edda;
+                color: #155724;
+            }
+
+            .status-warning {
+                background: #fff3cd;
+                color: #856404;
+            }
+
+            .status-critical {
+                background: #f8d7da;
+                color: #721c24;
+            }
+
+            .status-unknown {
+                background: #e2e3e5;
+                color: #383d41;
+            }
+
+            .submirror-item {
+                margin-left: 20px;
+                padding: 10px;
+                margin-top: 8px;
+                background: #f8f9fa;
+                border-radius: 4px;
+                border-left: 3px solid #6c757d;
+            }
+
+            .submirror-item.ok {
+                border-left-color: #28a745;
+            }
+
+            .submirror-item.warning {
+                border-left-color: #ffc107;
+            }
+
+            .submirror-item.critical {
+                border-left-color: #dc3545;
+            }
+
             @media print {
                 body {
                     background: white;
@@ -468,6 +624,205 @@ class HTMLReportGenerator:
         </footer>
         """
 
+    def generate_storage_topology(self) -> str:
+        """Generate storage topology HTML section"""
+        if not self.report.storage_topology:
+            return ""
+
+        topology = self.report.storage_topology
+        html = '<div class="section topology-section">\n'
+        html += '<h2 class="section-title">Storage Topology</h2>\n'
+
+        # Filesystem mappings with usage
+        if topology.filesystems:
+            html += '<div class="topology-card">\n'
+            html += '<h4>Filesystems & Storage Mappings</h4>\n'
+
+            # Sort by capacity if usage data is available
+            filesystems_sorted = sorted(
+                topology.filesystems,
+                key=lambda fs: fs.usage.capacity_pct if fs.usage else 0,
+                reverse=True
+            )
+
+            for fs in filesystems_sorted:
+                # Determine usage class
+                usage_class = ""
+                if fs.usage:
+                    if fs.usage.capacity_pct >= 90:
+                        usage_class = "critical-usage"
+                    elif fs.usage.capacity_pct >= 75:
+                        usage_class = "high-usage"
+
+                html += f'<div class="fs-item {usage_class}">\n'
+                html += '<details>\n'
+                html += '<summary style="cursor: pointer; font-weight: 600;">\n'
+                html += f'{fs.mount_point}'
+
+                # Add usage summary info to title
+                if fs.usage:
+                    capacity = fs.usage.capacity_pct
+                    size_gb = fs.usage.size_kb / 1024 / 1024
+                    html += f' <span style="color: #666;">({capacity}% used, {size_gb:.1f} GB)</span>'
+
+                html += '</summary>\n'
+
+                html += f'<div class="fs-detail"><span class="label">Device:</span> {fs.device}</div>\n'
+                html += f'<div class="fs-detail"><span class="label">Type:</span> {fs.fs_type}</div>\n'
+
+                # Show usage if available
+                if fs.usage:
+                    size_gb = fs.usage.size_kb / 1024 / 1024
+                    used_gb = fs.usage.used_kb / 1024 / 1024
+                    avail_gb = fs.usage.avail_kb / 1024 / 1024
+                    capacity = fs.usage.capacity_pct
+
+                    html += f'<div class="fs-detail"><span class="label">Size:</span> {size_gb:.1f} GB</div>\n'
+                    html += f'<div class="fs-detail"><span class="label">Used:</span> {used_gb:.1f} GB ({capacity}%)</div>\n'
+                    html += f'<div class="fs-detail"><span class="label">Available:</span> {avail_gb:.1f} GB</div>\n'
+
+                    # Usage bar
+                    bar_class = ""
+                    if capacity >= 90:
+                        bar_class = "critical"
+                    elif capacity >= 75:
+                        bar_class = "high"
+
+                    html += f'<div class="usage-bar"><div class="usage-fill {bar_class}" style="width: {capacity}%"></div></div>\n'
+
+                # Show storage stack
+                html += '<div class="storage-tree">\n'
+                if fs.svm_device:
+                    html += f'├─ SVM: {fs.svm_device.name} ({fs.svm_device.type})\n'
+                    for sm in fs.svm_device.submirrors[:2]:  # Show first 2 submirrors
+                        html += f'│  ├─ Submirror: {sm.name}\n'
+                        for sl in sm.slices[:1]:  # Show first slice
+                            html += f'│  │  └─ {sl.device} → {sl.physical_disk}\n'
+                elif fs.vxvm_volume:
+                    html += f'├─ VxVM Volume: {fs.vxvm_volume.name}\n'
+                    if fs.vxvm_disk_group:
+                        html += f'│  └─ Disk Group: {fs.vxvm_disk_group.name}\n'
+                elif fs.physical_disks:
+                    html += f'└─ Physical: {", ".join(fs.physical_disks[:3])}\n'
+                html += '</div>\n'
+
+                html += '</details>\n'
+                html += '</div>\n'
+
+            html += '</div>\n'
+
+        # SVM Devices Detailed
+        if topology.svm_devices:
+            html += '<div class="topology-card">\n'
+            html += f'<h4>SVM Devices - Detailed ({len(topology.svm_devices)})</h4>\n'
+
+            def get_status_class(state):
+                """Determine status class from state string"""
+                if not state:
+                    return 'unknown', 'status-unknown'
+                state_lower = state.lower()
+                if state_lower in ['okay', 'ok']:
+                    return 'ok', 'status-ok'
+                elif state_lower in ['resyncing', 'needs maintenance', 'last erred']:
+                    return 'warning', 'status-warning'
+                else:
+                    return 'critical', 'status-critical'
+
+            # Get SVM to filesystem mapping
+            svm_to_fs_map = getattr(topology, 'svm_to_fs_map', {})
+
+            for device in topology.svm_devices:
+                # Determine device status from submirrors
+                has_error = any(sm.state and sm.state.lower() not in ['okay', 'ok', ''] for sm in device.submirrors)
+                device_class = 'critical' if has_error else ''
+
+                html += f'<div class="svm-device {device_class}">\n'
+                html += '<details>\n'
+                html += '<summary style="cursor: pointer; font-weight: 600; margin-bottom: 10px;">\n'
+
+                # Show usage/mount point in title if available
+                if device.usage and device.usage_details:
+                    usage_label = device.usage_details if device.usage == "filesystem" else f"{device.usage.upper()}: {device.usage_details}"
+                    html += f'{usage_label} <span style="color: #666;">({device.name}: {device.type.upper()}'
+                elif device.usage:
+                    html += f'{device.usage.upper()} <span style="color: #666;">({device.name}: {device.type.upper()}'
+                else:
+                    html += f'{device.name}: {device.type.upper()}'
+
+                if device.size:
+                    html += f' - {device.size}'
+                if device.usage:
+                    html += ')</span>'
+                html += '</summary>\n'
+
+                if device.read_option:
+                    html += f'<div class="fs-detail"><span class="label">Read:</span> {device.read_option}</div>\n'
+                if device.write_option:
+                    html += f'<div class="fs-detail"><span class="label">Write:</span> {device.write_option}</div>\n'
+
+                # Show submirrors with status
+                for sm in device.submirrors:
+                    status_class, badge_class = get_status_class(sm.state)
+                    html += f'<div class="submirror-item {status_class}">\n'
+                    html += f'<strong>{sm.name}</strong> '
+                    if sm.state:
+                        html += f'<span class="{badge_class}">{sm.state}</span>'
+                    html += '<br>\n'
+
+                    if sm.size:
+                        html += f'<small>Size: {sm.size}</small> '
+                    if sm.state_timestamp:
+                        html += f'<small>| Last: {sm.state_timestamp}</small>'
+                    html += '<br>\n'
+
+                    # Show slices
+                    if sm.slices:
+                        html += '<small style="font-family: monospace;">'
+                        for sl in sm.slices:
+                            sl_status_class, sl_badge_class = get_status_class(sl.state)
+                            html += f'{sl.device} → {sl.physical_disk} '
+                            if sl.state:
+                                html += f'<span class="{sl_badge_class}">{sl.state}</span>'
+                            html += '<br>'
+                        html += '</small>'
+
+                    html += '</div>\n'
+
+                html += '</details>\n'
+                html += '</div>\n'
+
+            html += '</div>\n'
+            html += '<div class="topology-grid">\n'
+
+            # SVM Replicas
+            if topology.svm_replicas:
+                html += '<div class="topology-card">\n'
+                html += f'<h4>SVM State DB Replicas ({len(topology.svm_replicas)})</h4>\n'
+                active_count = sum(1 for r in topology.svm_replicas if r.is_active)
+                master_count = sum(1 for r in topology.svm_replicas if r.is_master)
+                html += f'<div class="fs-detail"><span class="label">Active:</span> {active_count}</div>\n'
+                html += f'<div class="fs-detail"><span class="label">Master:</span> {master_count}</div>\n'
+                for replica in topology.svm_replicas[:5]:
+                    status = "ACTIVE" if replica.is_active else "INACTIVE"
+                    html += f'<div class="fs-detail" style="font-size:0.8em">{replica.device} - {status}</div>\n'
+                html += '</div>\n'
+
+            html += '</div>\n'
+
+        # VxVM Disk Groups
+        if topology.vxvm_disk_groups:
+            html += '<div class="topology-card">\n'
+            html += f'<h4>VxVM Disk Groups ({len(topology.vxvm_disk_groups)})</h4>\n'
+            html += '<details>\n<summary style="cursor: pointer;">Show all {0} disk groups</summary>\n'.format(len(topology.vxvm_disk_groups))
+            for dg in topology.vxvm_disk_groups:
+                html += f'<div class="fs-detail"><span class="label">{dg.name}:</span> '
+                html += f'{len(dg.volumes)} volumes, {len(dg.disks)} disks</div>\n'
+            html += '</details>\n'
+            html += '</div>\n'
+
+        html += '</div>\n'
+        return html
+
     def generate(self) -> str:
         """Generate complete HTML report"""
         html = f"""
@@ -485,6 +840,7 @@ class HTMLReportGenerator:
         <div class="content">
             {self.generate_system_info()}
             {self.generate_summary_stats()}
+            {self.generate_storage_topology()}
             {self.generate_issues()}
         </div>
         {self.generate_footer()}
