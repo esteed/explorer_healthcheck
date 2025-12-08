@@ -8,6 +8,10 @@ VxVM cross-referencing, and trend analysis.
 import os
 import re
 import sys
+import tarfile
+import zipfile
+import tempfile
+import shutil
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Set
@@ -36,6 +40,9 @@ class DiskEvent:
     event_type: str = ""  # offline, error, warning, etc.
     message: str = ""
     source_file: str = ""
+    explanation: str = ""  # Why this event was flagged as notable
+    context_before: List[str] = field(default_factory=list)  # Lines before the event
+    context_after: List[str] = field(default_factory=list)   # Lines after the event
 
 
 @dataclass
@@ -50,15 +57,45 @@ class VxVMDisk:
 
 
 @dataclass
+class VxVMSubdisk:
+    """Veritas Volume Manager subdisk"""
+    name: str
+    plex: str = ""
+    disk: str = ""  # dm_name
+    disk_offset: int = 0
+    length: int = 0
+    col_offset: int = 0
+    device: str = ""  # da_name
+    state: str = ""  # ENA, NDEV, etc.
+
+
+@dataclass
+class VxVMPlex:
+    """Veritas Volume Manager plex"""
+    name: str
+    volume: str = ""
+    kstate: str = ""  # ENABLED, DISABLED
+    state: str = ""  # ACTIVE, NODEVICE
+    length: int = 0
+    layout: str = ""  # CONCAT, STRIPE, etc.
+    ncol_wid: str = ""  # Number of columns/width for striped
+    mode: str = ""  # RW, RO
+    subdisks: List['VxVMSubdisk'] = field(default_factory=list)
+
+
+@dataclass
 class VxVMVolume:
     """Veritas Volume Manager volume"""
     name: str
     disk_group: str
     type: str = ""  # fsgen, etc.
-    state: str = ""  # ENABLED, DISABLED
-    plexes: List[str] = field(default_factory=list)
-    subdisks: List[str] = field(default_factory=list)
-    size: int = 0
+    kstate: str = ""  # ENABLED, DISABLED
+    state: str = ""  # ACTIVE, NODEVICE
+    length: int = 0
+    readpol: str = ""  # SELECT, ROUND, etc.
+    prefplex: str = ""
+    utype: str = ""  # fsgen, etc.
+    plexes: List['VxVMPlex'] = field(default_factory=list)
 
 
 @dataclass
@@ -66,9 +103,33 @@ class VxVMDiskGroup:
     """Veritas Volume Manager disk group"""
     name: str
     dgid: str = ""
+    group_id: str = ""
     volumes: List[VxVMVolume] = field(default_factory=list)
     disks: List[VxVMDisk] = field(default_factory=list)
     status: str = ""
+
+
+@dataclass
+class VCSResource:
+    """Veritas Cluster Server resource"""
+    name: str
+    type: str = ""
+    group: str = ""
+    state: str = ""  # ONLINE, OFFLINE
+    system: str = ""  # System where resource is running
+    dependencies: List[str] = field(default_factory=list)
+    attributes: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class VCSResourceGroup:
+    """Veritas Cluster Server resource group"""
+    name: str
+    system: str = ""  # System where group is running
+    state: str = ""  # ONLINE, OFFLINE, PARTIAL
+    autostart: str = ""
+    resources: List['VCSResource'] = field(default_factory=list)
+    dependencies: List[str] = field(default_factory=list)  # Other groups this depends on
 
 
 @dataclass
@@ -192,6 +253,48 @@ class Filesystem:
 
 
 @dataclass
+class FCPath:
+    """Fibre Channel path to a LUN"""
+    os_device: str  # e.g., c1t5006016D48E00F85d0
+    logical_path: str  # e.g., /dev/rdsk/c1t5006016D48E00F85d0s2
+    physical_path: str  # e.g., /devices/pci@0,600000/pci@0/pci@9/lpfc@0/fp@0,0/ssd@w5006016d48e00f85,0:c,raw
+    hba_device_path: str  # e.g., /devices/pci@0,600000/pci@0/pci@9/lpfc@0/fp@0,0
+    hba_port_wwn: str = ""  # Port WWN of HBA
+    target_port_wwn: str = ""  # Target port WWN on SAN (from cXtYYYdZ)
+    lun_hex: str = ""  # LUN number in hex (0, 1, a, b, etc from physical path)
+
+
+@dataclass
+class SANLun:
+    """Physical SAN LUN with multipath information (grouped by Node WWN + LUN number)"""
+    node_wwn: str  # Node WWN of the storage device (identifies the physical LUN)
+    lun_hex: str  # LUN number in hex (0, 1, a, b, c, d, e, f, 10, 11, etc.)
+    lun_decimal: int = 0  # LUN number in decimal
+    vendor: str = ""  # e.g., EMC
+    product: str = ""  # e.g., SYMMETRIX
+    model: str = ""  # e.g., 5874
+    size_mb: float = 0.0  # Size in MB
+    cylinders: int = 0
+    heads: int = 0
+    sectors: int = 0
+    is_gatekeeper: bool = False  # True if this is a gatekeeper LUN
+    is_failed: bool = False  # True if disk failed (drive type unknown with no geometry)
+    paths: List[FCPath] = field(default_factory=list)  # All OS paths to this physical LUN
+    os_devices: List[str] = field(default_factory=list)  # All OS device names (c1t..d0, c2t..d0, etc.)
+
+
+@dataclass
+class HBAPort:
+    """HBA Port information"""
+    device_path: str  # e.g., /devices/pci@0,600000/pci@0/pci@9/lpfc@0/fp@0,0
+    port_wwn: str  # Port WWN
+    node_wwn: str  # Node WWN
+    status: str = "UNKNOWN"  # CONNECTED, NOT CONNECTED
+    port_number: int = 0  # Port number (0, 1, etc.)
+    pci_slot: str = ""  # PCI slot identifier
+
+
+@dataclass
 class StorageTopology:
     """Complete storage topology mapping"""
     filesystems: List[Filesystem] = field(default_factory=list)
@@ -199,6 +302,119 @@ class StorageTopology:
     svm_replicas: List[SVMReplica] = field(default_factory=list)
     vxvm_disk_groups: List[VxVMDiskGroup] = field(default_factory=list)
     filesystem_usage: List[FilesystemUsage] = field(default_factory=list)
+    san_luns: List[SANLun] = field(default_factory=list)  # SAN LUN mapping
+    hba_ports: List[HBAPort] = field(default_factory=list)  # HBA ports
+    vxvm_os_device_map: Dict[str, str] = field(default_factory=dict)  # da_name -> os_device (without slice)
+
+
+@dataclass
+class ZoneFilesystem:
+    """Zone filesystem mount"""
+    dir: str
+    special: str
+    type: str = "lofs"
+
+
+@dataclass
+class ZoneNetwork:
+    """Zone network configuration"""
+    physical: str = ""
+    address: str = ""
+    defrouter: str = ""
+
+
+@dataclass
+class Zone:
+    """Solaris Zone configuration"""
+    zone_id: str = ""  # ID when running
+    name: str = ""
+    status: str = ""  # running, configured, installed, etc.
+    path: str = ""
+    brand: str = "native"
+    ip_type: str = "shared"
+    autoboot: str = "false"
+    pool: str = ""
+    filesystems: List[ZoneFilesystem] = field(default_factory=list)
+    networks: List[ZoneNetwork] = field(default_factory=list)
+    ip_addresses: List[str] = field(default_factory=list)
+    dns_servers: List[str] = field(default_factory=list)
+    search_domains: List[str] = field(default_factory=list)
+    ntp_servers: List[str] = field(default_factory=list)
+
+
+@dataclass
+class NetworkInterface:
+    """Network interface information"""
+    name: str
+    type: str = ""
+    status: str = ""
+    speed: str = ""
+    duplex: str = ""
+    mtu: str = ""
+    ip_address: str = ""
+    mac_address: str = ""
+    netmask: str = ""
+    zone: str = ""  # Zone name if interface is attached to a zone
+    parent_interface: str = ""  # Parent interface name for virtual interfaces (e.g., "bge0" for "bge0:1")
+    aggregation_key: int = 0  # Aggregation key if this is an aggregation
+    slave_interfaces: List[str] = field(default_factory=list)  # Slave interfaces for aggregations
+
+
+@dataclass
+class PerformanceMetrics:
+    """System performance metrics"""
+    load_avg_1min: float = 0.0
+    load_avg_5min: float = 0.0
+    load_avg_15min: float = 0.0
+    cpu_user: float = 0.0
+    cpu_system: float = 0.0
+    cpu_idle: float = 0.0
+    memory_free_gb: float = 0.0
+    swap_free_gb: float = 0.0
+    vmstat_summary: str = ""
+    iostat_summary: str = ""
+    ipcs_summary: str = ""
+    # Boot-time statistics (since last reboot)
+    boot_cpu_user: float = 0.0
+    boot_cpu_system: float = 0.0
+    boot_cpu_idle: float = 0.0
+    boot_runnable_avg: float = 0.0
+    boot_blocked_avg: float = 0.0
+    boot_swap_in: int = 0  # pages swapped in
+    boot_swap_out: int = 0  # pages swapped out
+    boot_context_switches: int = 0
+    boot_system_calls: int = 0
+    boot_interrupts: int = 0
+    boot_analysis: str = ""  # Human-readable analysis
+    # Iostat boot-time statistics
+    iostat_disk_errors: Dict[str, Dict[str, int]] = field(default_factory=dict)
+
+
+@dataclass
+class SecurityEvent:
+    """Security-related event"""
+    timestamp: str
+    event_type: str  # failed_login, security_violation, audit_event
+    user: str
+    source: str
+    message: str
+    severity: str = "info"  # info, warning, critical
+
+
+@dataclass
+class Package:
+    """Software package information"""
+    pkginst: str
+    name: str
+    category: str = ""
+    arch: str = ""
+    version: str = ""
+    vendor: str = ""
+    install_date: str = ""
+    status: str = ""
+    description: str = ""
+    files_count: str = ""
+    blocks_used: str = ""
 
 
 @dataclass
@@ -208,6 +424,12 @@ class HealthReport:
     issues: List[HealthIssue] = field(default_factory=list)
     disk_analyses: List[DiskAnalysis] = field(default_factory=list)
     storage_topology: Optional[StorageTopology] = None
+    network_interfaces: List[NetworkInterface] = field(default_factory=list)
+    zones: List[Zone] = field(default_factory=list)
+    performance_metrics: Optional[PerformanceMetrics] = None
+    security_events: List[SecurityEvent] = field(default_factory=list)
+    packages: List[Package] = field(default_factory=list)
+    vcs_resource_groups: List[VCSResourceGroup] = field(default_factory=list)
     analysis_date: datetime = field(default_factory=datetime.now)
     bundle_path: str = ""
 
@@ -264,8 +486,19 @@ class ExplorerParser:
         return sections
 
     def read_file(self, filename: str) -> Optional[str]:
-        """Read a file from the collect directory"""
-        file_path = self.collect_dir / filename
+        """Read a file from the collect directory (supports glob patterns)"""
+        # Check if filename contains wildcards
+        if '*' in filename or '?' in filename:
+            # Use glob to find matching file
+            matches = list(self.collect_dir.glob(filename))
+            if matches:
+                # Use the first match
+                file_path = matches[0]
+            else:
+                return None
+        else:
+            file_path = self.collect_dir / filename
+
         if file_path.exists():
             try:
                 with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -288,6 +521,17 @@ class ExplorerParser:
         """Extract basic system information"""
         info = SystemInfo()
 
+        # First, try to read hostname from /etc/nodename (most reliable)
+        nodename_file = self.bundle_path / "etc" / "nodename"
+        if nodename_file.exists():
+            try:
+                with open(nodename_file, 'r', encoding='utf-8', errors='ignore') as f:
+                    hostname = f.read().strip()
+                    if hostname:
+                        info.hostname = hostname
+            except Exception:
+                pass  # Fall back to uname if this fails
+
         # Parse cfg_z_global.txt for system info
         content = self.read_file("EXPLORER_XPLR_cfg_z_global.txt")
         if not content:
@@ -295,7 +539,7 @@ class ExplorerParser:
 
         sections = self.parse_sections(content)
 
-        # Extract hostname and OS version from uname output
+        # Extract hostname (if not already set) and OS version from uname output
         for section_name, section_content in sections.items():
             if 'System Name' in section_name or 'uname -a' in section_content:
                 verbatim, _ = self.parse_verbatim_block(section_content)
@@ -303,7 +547,9 @@ class ExplorerParser:
                     # Parse: SunOS hsd0003 5.10 Generic_144488-17 sun4u sparc SUNW,SPARC-Enterprise
                     parts = verbatim.strip().split()
                     if len(parts) >= 7:
-                        info.hostname = parts[1]
+                        # Only set hostname from uname if not already set from /etc/nodename
+                        if not info.hostname:
+                            info.hostname = parts[1]
                         info.os_version = f"{parts[0]} {parts[2]}"
                         info.kernel_version = parts[3]
                         info.platform = parts[6] if len(parts) > 6 else parts[4]
@@ -399,6 +645,154 @@ class ExplorerParser:
             disk_groups.append(dg)
 
         return disk_groups
+
+    def parse_vxvm_detailed_hierarchy(self) -> List[VxVMDiskGroup]:
+        """Parse detailed VxVM hierarchy from vxprint-Ath.out"""
+        disk_groups = []
+
+        # Read vxprint-Ath.out file
+        vxprint_file = self.bundle_path / "disks" / "vxvm" / "vxprint-Ath.out"
+        if not vxprint_file.exists():
+            return disk_groups
+
+        with open(vxprint_file, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+
+        # Split by disk groups
+        current_dg = None
+        current_vol = None
+        current_plex = None
+
+        for line in content.split('\n'):
+            line = line.strip()
+
+            # New disk group
+            if line.startswith('Disk group:'):
+                if current_dg:
+                    disk_groups.append(current_dg)
+                dg_name = line.replace('Disk group:', '').strip()
+                current_dg = VxVMDiskGroup(name=dg_name)
+                current_vol = None
+                current_plex = None
+                continue
+
+            if not current_dg:
+                continue
+
+            # Disk group line: dg <name> <nconfig> <nlog> <minors> <group-id>
+            if line.startswith('dg '):
+                parts = line.split()
+                if len(parts) >= 5:
+                    current_dg.group_id = parts[4]
+
+            # Disk media line: dm <dm_name> <da_name> <type> <privlen> <publen> <state>
+            elif line.startswith('dm '):
+                parts = line.split()
+                if len(parts) >= 2:
+                    dm_name = parts[1]
+                    da_name = parts[2] if len(parts) > 2 and parts[2] != '-' else ""
+                    status = parts[6] if len(parts) > 6 else ""
+                    disk = VxVMDisk(
+                        dm_name=dm_name,
+                        da_name=da_name,
+                        disk_group=current_dg.name,
+                        status=status
+                    )
+                    current_dg.disks.append(disk)
+
+            # Volume line: v  <name> <rvg/vset/co> <kstate> <state> <length> <readpol> <prefplex> <utype>
+            elif line.startswith('v  '):
+                parts = line.split()
+                if len(parts) >= 6:
+                    vol_name = parts[1]
+                    kstate = parts[3]
+                    state = parts[4]
+                    length = int(parts[5]) if parts[5].isdigit() else 0
+                    readpol = parts[6] if len(parts) > 6 else ""
+                    prefplex = parts[7] if len(parts) > 7 else ""
+                    utype = parts[8] if len(parts) > 8 else ""
+
+                    current_vol = VxVMVolume(
+                        name=vol_name,
+                        disk_group=current_dg.name,
+                        kstate=kstate,
+                        state=state,
+                        length=length,
+                        readpol=readpol,
+                        prefplex=prefplex,
+                        utype=utype
+                    )
+                    current_dg.volumes.append(current_vol)
+                    current_plex = None
+
+            # Plex line: pl <name> <volume> <kstate> <state> <length> <layout> <ncol/wid> <mode>
+            elif line.startswith('pl ') and current_vol:
+                parts = line.split()
+                if len(parts) >= 6:
+                    plex_name = parts[1]
+                    kstate = parts[3]
+                    state = parts[4]
+                    length = int(parts[5]) if parts[5].isdigit() else 0
+                    layout = parts[6] if len(parts) > 6 else ""
+                    ncol_wid = parts[7] if len(parts) > 7 else ""
+                    mode = parts[8] if len(parts) > 8 else ""
+
+                    current_plex = VxVMPlex(
+                        name=plex_name,
+                        volume=current_vol.name,
+                        kstate=kstate,
+                        state=state,
+                        length=length,
+                        layout=layout,
+                        ncol_wid=ncol_wid,
+                        mode=mode
+                    )
+                    current_vol.plexes.append(current_plex)
+
+            # Subdisk line: sd <name> <plex> <disk> <diskoffs> <length> <col/off> <device> <mode>
+            elif line.startswith('sd ') and current_plex:
+                parts = line.split()
+                if len(parts) >= 7:
+                    sd_name = parts[1]
+                    disk = parts[3]
+                    disk_offset = int(parts[4]) if parts[4].isdigit() else 0
+                    length = int(parts[5]) if parts[5].isdigit() else 0
+                    col_offset = int(parts[6]) if parts[6].isdigit() else 0
+                    device = parts[7] if len(parts) > 7 else ""
+                    state = parts[8] if len(parts) > 8 else ""
+
+                    subdisk = VxVMSubdisk(
+                        name=sd_name,
+                        plex=current_plex.name,
+                        disk=disk,
+                        disk_offset=disk_offset,
+                        length=length,
+                        col_offset=col_offset,
+                        device=device,
+                        state=state
+                    )
+                    current_plex.subdisks.append(subdisk)
+
+        # Add last disk group
+        if current_dg:
+            disk_groups.append(current_dg)
+
+        return disk_groups
+
+    def parse_vcs_resource_groups(self) -> List[VCSResourceGroup]:
+        """Parse VCS resource groups and resources"""
+        resource_groups = []
+
+        # VCS configuration is typically in /etc/VRTSvcs/conf/config/main.cf
+        # For now, return empty list if file doesn't exist
+        vcs_config_file = self.bundle_path / "etc" / "VRTSvcs" / "conf" / "config" / "main.cf"
+        if not vcs_config_file.exists():
+            return resource_groups
+
+        # TODO: Implement VCS parsing when test data is available
+        # VCS main.cf uses a custom syntax with "group" and "resource" blocks
+
+        return resource_groups
 
     def parse_hba_link_errors(self) -> List[HBALinkError]:
         """Parse FC HBA link error statistics"""
@@ -700,7 +1094,17 @@ class ExplorerParser:
     def parse_vfstab(self) -> List[Filesystem]:
         """Parse /etc/vfstab for filesystem definitions"""
         filesystems = []
-        content = self.read_file("EXPLORER_XPLR_R01499_etc_vfstab.lin")
+        # Try to find vfstab file - handle different explorer versions
+        content = self.read_file("EXPLORER_XPLR_R*_etc_vfstab.lin")
+        if not content:
+            # Fallback to direct file
+            vfstab_path = self.bundle_path / "etc" / "vfstab"
+            if vfstab_path.exists():
+                try:
+                    with open(vfstab_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        content = f.read()
+                except Exception:
+                    pass
         if not content:
             return filesystems
 
@@ -962,12 +1366,16 @@ class ExplorerParser:
             elif fs.device in usage_by_device:
                 fs.usage = usage_by_device[fs.device]
 
+        # Parse VxVM OS device mapping (da_name -> os_device without slice)
+        vxvm_os_device_map = self.parse_vxvm_os_device_map()
+
         topology = StorageTopology(
             filesystems=filesystems,
             svm_devices=svm_devices,
             svm_replicas=svm_replicas,
             vxvm_disk_groups=vxvm_disk_groups,
-            filesystem_usage=filesystem_usage
+            filesystem_usage=filesystem_usage,
+            vxvm_os_device_map=vxvm_os_device_map
         )
 
         # Store the SVM->FS mapping as a helper attribute (not in dataclass)
@@ -1102,6 +1510,774 @@ class ExplorerParser:
         output.append("=" * 80)
         return "\n".join(output)
 
+    def parse_network_config(self) -> List[NetworkInterface]:
+        """Parse network configuration from ifconfig-a.out file"""
+        interfaces = []
+
+        # Parse ifconfig-a.out from sysconfig folder
+        ifconfig_file = self.bundle_path / "sysconfig" / "ifconfig-a.out"
+        if not ifconfig_file.exists():
+            return interfaces
+
+        with open(ifconfig_file, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+
+        current_iface = None
+        i = 0
+        while i < len(lines):
+            line = lines[i].strip()
+
+            # Check if this is an interface definition line
+            # Format: bge0: flags=1000843<UP,BROADCAST,RUNNING,MULTICAST,IPv4> mtu 1500 index 4
+            if ':' in line and 'flags=' in line:
+                parts = line.split()
+                iface_name = parts[0].rstrip(':')
+
+                # Determine parent interface for virtual interfaces
+                parent_interface = ""
+                if ':' in iface_name:
+                    # This is a virtual interface like bge0:1
+                    parent_interface = iface_name.split(':')[0]
+
+                # Extract status from flags
+                # RUNNING indicates the interface is operationally up
+                # UP indicates administratively up (less reliable indicator)
+                status = "down"
+                if 'RUNNING' in line or 'UP' in line:
+                    status = "up"
+
+                # Extract MTU
+                mtu = ""
+                for j, part in enumerate(parts):
+                    if part == "mtu" and j+1 < len(parts):
+                        mtu = parts[j+1]
+                        break
+
+                # Determine interface type
+                iface_type = "physical"
+                if ':' in iface_name:
+                    iface_type = "virtual"
+                elif iface_name.startswith('lo'):
+                    iface_type = "loopback"
+                elif iface_name.startswith('aggr'):
+                    iface_type = "aggregation"
+                elif iface_name.startswith('sppp'):
+                    iface_type = "point-to-point"
+
+                current_iface = NetworkInterface(
+                    name=iface_name,
+                    type=iface_type,
+                    status=status,
+                    mtu=mtu,
+                    parent_interface=parent_interface
+                )
+                interfaces.append(current_iface)
+
+                # Look ahead for zone, inet, and ether lines
+                i += 1
+                while i < len(lines):
+                    next_line = lines[i].strip()
+
+                    # Stop if we hit another interface definition
+                    if ':' in next_line and 'flags=' in next_line:
+                        i -= 1  # Back up so we process this line in the main loop
+                        break
+
+                    # Check for zone line
+                    if next_line.startswith('zone '):
+                        current_iface.zone = next_line.split()[1]
+
+                    # Check for inet line
+                    elif next_line.startswith('inet '):
+                        parts = next_line.split()
+                        if len(parts) >= 2:
+                            current_iface.ip_address = parts[1]
+                        # Extract netmask
+                        if 'netmask' in parts:
+                            idx = parts.index('netmask')
+                            if idx + 1 < len(parts):
+                                current_iface.netmask = parts[idx + 1]
+
+                    # Check for ether line
+                    elif next_line.startswith('ether '):
+                        parts = next_line.split()
+                        if len(parts) >= 2:
+                            current_iface.mac_address = parts[1]
+
+                    # Empty line might indicate end of this interface block
+                    elif not next_line:
+                        break
+
+                    i += 1
+
+            i += 1
+
+        # Parse aggregation configuration from dladm files
+        self._enrich_aggregations(interfaces)
+
+        return interfaces
+
+    def _enrich_aggregations(self, interfaces: List[NetworkInterface]) -> None:
+        """Enrich aggregation interfaces with slave interface information"""
+        # Parse dladm show-aggr output to get slave interfaces for each aggregation key
+        aggr_file = self.bundle_path / "netinfo" / "dladm" / "dladm_show-aggr_-L.out"
+        if not aggr_file.exists():
+            return
+
+        # Map of aggregation key to list of slave interfaces
+        aggr_slaves = {}  # key -> [slave1, slave2, ...]
+
+        try:
+            with open(aggr_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+
+            # Parse the output - format:
+            # key: 1 (0x0001)	policy: L4	address: 0:1b:21:a2:d2:6b (auto)
+            #         LACP mode: off	LACP timer: short
+            #     device    activity timeout aggregatable sync  coll dist defaulted expired
+            #     e1000g1   passive  short   yes          no    no   no   no        no
+            # key: 2 (0x0002)	policy: L4	address: 0:1b:21:a2:d2:6a (auto)
+            #         LACP mode: active	LACP timer: short
+            #     device    activity timeout aggregatable sync  coll dist defaulted expired
+            #     e1000g0   active   short   yes          yes   yes  yes  no        no
+            #     e1000g2   active   short   yes          yes   yes  yes  no        no
+
+            lines = content.split('\n')
+            current_key = None
+            for line in lines:
+                line = line.strip()
+                # Check for key line
+                if line.startswith('key:'):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            current_key = int(parts[1])
+                            aggr_slaves[current_key] = []
+                        except ValueError:
+                            pass
+                # Check for device line (slave interface)
+                elif current_key is not None and line and not line.startswith('LACP') and 'activity' not in line:
+                    # Device lines start with interface name followed by status fields
+                    parts = line.split()
+                    if parts and not parts[0] in ['device', 'LACP']:
+                        # First part should be the interface name (e.g., e1000g0, e1000g1)
+                        device = parts[0]
+                        # Verify it looks like an interface name
+                        if any(c.isdigit() for c in device) and not device.startswith('key'):
+                            aggr_slaves[current_key].append(device)
+
+        except Exception as e:
+            print(f"Warning: Could not parse aggregation configuration: {e}")
+            return
+
+        # Also parse dladm show-link to get aggregation key for each aggr interface
+        # This maps aggr interface name to key
+        link_file = self.bundle_path / "netinfo" / "dladm" / "dladm_show-link.out"
+        aggr_keys = {}  # aggr_name -> key
+        if link_file.exists():
+            try:
+                with open(link_file, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        # Format: aggr1    	type: non-vlan	mtu: 1500	aggregation: key 1
+                        if 'aggregation:' in line and 'key' in line:
+                            parts = line.split()
+                            aggr_name = parts[0]
+                            # Find key number
+                            key_idx = parts.index('key')
+                            if key_idx + 1 < len(parts):
+                                try:
+                                    key = int(parts[key_idx + 1])
+                                    aggr_keys[aggr_name] = key
+                                except ValueError:
+                                    pass
+            except Exception as e:
+                print(f"Warning: Could not parse dladm show-link: {e}")
+
+        # Update interface objects with aggregation information
+        for iface in interfaces:
+            if iface.type == "aggregation":
+                # Get base aggregation name (without VLAN suffix)
+                base_name = iface.name
+                # For VLAN interfaces like aggr92002, the base is still the interface name
+                # but we need to check if it's in aggr_keys or if we need to extract base
+                if base_name in aggr_keys:
+                    key = aggr_keys[base_name]
+                    iface.aggregation_key = key
+                    if key in aggr_slaves:
+                        iface.slave_interfaces = aggr_slaves[key]
+                else:
+                    # Check if this might be a VLAN on an aggregation
+                    # Format: aggr<number><vlan_id> where base is aggr<number>
+                    # Example: aggr92002 is VLAN 92 on aggr2
+                    # We need to find the base aggregation
+                    for aggr_name, key in aggr_keys.items():
+                        if base_name.startswith(aggr_name) or aggr_name.startswith('aggr'):
+                            # This might be the base - check if they share the key
+                            iface.aggregation_key = key
+                            if key in aggr_slaves:
+                                iface.slave_interfaces = aggr_slaves[key]
+                            break
+
+    def parse_performance_metrics(self) -> PerformanceMetrics:
+        """Parse performance metrics from sysconfig folder"""
+        metrics = PerformanceMetrics()
+
+        # Parse uptime for load averages
+        uptime_file = self.bundle_path / "sysconfig" / "uptime.out"
+        if uptime_file.exists():
+            with open(uptime_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read().strip()
+                # Format: "10:02pm  up 253 day(s), 18:17,  0 users,  load average: 5.37, 4.77, 4.45"
+                if 'load average:' in content:
+                    load_part = content.split('load average:')[1].strip()
+                    load_values = load_part.split(',')
+                    if len(load_values) >= 3:
+                        try:
+                            metrics.load_avg_1min = float(load_values[0].strip())
+                            metrics.load_avg_5min = float(load_values[1].strip())
+                            metrics.load_avg_15min = float(load_values[2].strip())
+                        except ValueError:
+                            pass
+
+        # Parse vmstat for CPU and memory
+        vmstat_file = self.bundle_path / "sysconfig" / "vmstat_3_3.out"
+        if vmstat_file.exists():
+            with open(vmstat_file, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = f.readlines()
+                # Skip header lines, get data lines
+                data_lines = [l for l in lines if l.strip() and not l.strip().startswith('kthr') and not l.strip().startswith('r b w')]
+
+                if data_lines:
+                    # FIRST data line = boot-time averages (since last reboot)
+                    first_line = data_lines[0].split()
+                    if len(first_line) >= 21:
+                        try:
+                            # vmstat format:
+                            # r b w   swap  free  re  mf pi po fr de sr m1 m2 m3 m4   in   sy   cs us sy id
+                            # 0 1 2    3      4    5   6  7  8  9 10 11 12 13 14 15   16   17   18 19 20 21
+                            metrics.boot_runnable_avg = float(first_line[0])
+                            metrics.boot_blocked_avg = float(first_line[1])
+                            metrics.boot_swap_in = int(first_line[7])   # pi = pages in
+                            metrics.boot_swap_out = int(first_line[8])  # po = pages out
+                            metrics.boot_interrupts = int(first_line[16])  # in = interrupts
+                            metrics.boot_system_calls = int(first_line[17])  # sy = system calls
+                            metrics.boot_context_switches = int(first_line[18])  # cs = context switches
+                            metrics.boot_cpu_user = float(first_line[19])  # us = user CPU %
+                            metrics.boot_cpu_system = float(first_line[20])  # sy = system CPU %
+                            metrics.boot_cpu_idle = float(first_line[21])  # id = idle CPU %
+
+                            # Generate analysis
+                            analysis = []
+                            if metrics.boot_cpu_idle < 20:
+                                analysis.append(f"System has been heavily loaded since boot with only {metrics.boot_cpu_idle:.1f}% average idle CPU.")
+                            elif metrics.boot_cpu_idle < 50:
+                                analysis.append(f"System has been moderately loaded since boot with {metrics.boot_cpu_idle:.1f}% average idle CPU.")
+                            else:
+                                analysis.append(f"System has been lightly loaded since boot with {metrics.boot_cpu_idle:.1f}% average idle CPU.")
+
+                            if metrics.boot_swap_in > 1000 or metrics.boot_swap_out > 1000:
+                                analysis.append(f"Significant memory pressure detected: {metrics.boot_swap_in} pages swapped in, {metrics.boot_swap_out} pages swapped out.")
+
+                            if metrics.boot_runnable_avg > 2:
+                                analysis.append(f"Average runnable process count ({metrics.boot_runnable_avg:.1f}) indicates CPU contention.")
+
+                            if metrics.boot_blocked_avg > 1:
+                                analysis.append(f"Average blocked process count ({metrics.boot_blocked_avg:.1f}) indicates I/O bottlenecks.")
+
+                            metrics.boot_analysis = " ".join(analysis) if analysis else "System performance has been normal since boot."
+                        except (ValueError, IndexError):
+                            pass
+
+                    # LAST data line = current snapshot
+                    last_line = data_lines[-1].split()
+                    if len(last_line) >= 21:
+                        try:
+                            metrics.cpu_user = float(last_line[-3])
+                            metrics.cpu_system = float(last_line[-2])
+                            metrics.cpu_idle = float(last_line[-1])
+                            # Memory in KB, convert to GB
+                            metrics.memory_free_gb = float(last_line[4]) / 1024 / 1024
+                            metrics.swap_free_gb = float(last_line[3]) / 1024 / 1024
+                        except (ValueError, IndexError):
+                            pass
+
+                metrics.vmstat_summary = ''.join(lines[-5:]) if len(lines) >= 5 else ''.join(lines)
+
+        # Parse iostat-En.out for disk error statistics
+        iostat_file = self.bundle_path / "sysconfig" / "iostat-En.out"
+        if iostat_file.exists():
+            with open(iostat_file, 'r', encoding='utf-8', errors='ignore') as f:
+                content = f.read()
+                metrics.iostat_summary = content[:1000]  # First 1000 chars
+
+                # Parse disk errors
+                current_disk = None
+                for line in content.split('\n'):
+                    # Look for disk name lines
+                    if 'Soft Errors:' in line and 'Hard Errors:' in line:
+                        parts = line.split()
+                        if len(parts) >= 9:
+                            disk_name = parts[0]
+                            try:
+                                soft_errors = int(parts[3])
+                                hard_errors = int(parts[6])
+                                transport_errors = int(parts[9])
+
+                                if soft_errors > 0 or hard_errors > 0 or transport_errors > 0:
+                                    metrics.iostat_disk_errors[disk_name] = {
+                                        'soft': soft_errors,
+                                        'hard': hard_errors,
+                                        'transport': transport_errors
+                                    }
+                            except (ValueError, IndexError):
+                                pass
+
+        # Parse ipcs summary - NO LONGER NEEDED PER USER REQUEST
+        # ipcs_file = self.bundle_path / "sysconfig" / "ipcs-a.out"
+        # if ipcs_file.exists():
+        #     with open(ipcs_file, 'r', encoding='utf-8', errors='ignore') as f:
+        #         metrics.ipcs_summary = f.read()[:1000]
+
+        return metrics
+
+    def parse_security_events(self) -> List[SecurityEvent]:
+        """Parse security events from logs"""
+        events = []
+
+        # Parse message files for failed logins and security events
+        messages_dir = self.bundle_path / "messages"
+        if messages_dir.exists():
+            for msg_file in messages_dir.glob("*"):
+                if msg_file.is_file():
+                    with open(msg_file, 'r', encoding='utf-8', errors='ignore') as f:
+                        for line in f:
+                            line_lower = line.lower()
+                            # Look for failed login attempts
+                            if 'failed' in line_lower and 'login' in line_lower:
+                                parts = line.split()
+                                timestamp = ' '.join(parts[:3]) if len(parts) >= 3 else "unknown"
+                                events.append(SecurityEvent(
+                                    timestamp=timestamp,
+                                    event_type="failed_login",
+                                    user="unknown",
+                                    source=msg_file.name,
+                                    message=line.strip(),
+                                    severity="warning"
+                                ))
+                            # Look for security violations
+                            elif 'security' in line_lower or 'violation' in line_lower:
+                                parts = line.split()
+                                timestamp = ' '.join(parts[:3]) if len(parts) >= 3 else "unknown"
+                                events.append(SecurityEvent(
+                                    timestamp=timestamp,
+                                    event_type="security_violation",
+                                    user="unknown",
+                                    source=msg_file.name,
+                                    message=line.strip(),
+                                    severity="critical"
+                                ))
+                            # Look for audit events
+                            elif 'audit' in line_lower and ('fail' in line_lower or 'error' in line_lower):
+                                parts = line.split()
+                                timestamp = ' '.join(parts[:3]) if len(parts) >= 3 else "unknown"
+                                events.append(SecurityEvent(
+                                    timestamp=timestamp,
+                                    event_type="audit_event",
+                                    user="unknown",
+                                    source=msg_file.name,
+                                    message=line.strip(),
+                                    severity="warning"
+                                ))
+
+        return events[:100]  # Limit to 100 most recent
+
+    def parse_packages(self) -> List[Package]:
+        """Parse package information from pkginfo-l.out"""
+        packages = []
+        pkginfo_file = self.bundle_path / "patch+pkg" / "pkginfo-l.out"
+
+        if not pkginfo_file.exists():
+            return packages
+
+        current_pkg = None
+        with open(pkginfo_file, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                line = line.strip()
+
+                # New package starts
+                if line.startswith('PKGINST:'):
+                    if current_pkg:
+                        packages.append(current_pkg)
+                    pkginst = line.split(':', 1)[1].strip()
+                    current_pkg = Package(pkginst=pkginst, name="")
+
+                elif current_pkg:
+                    if line.startswith('NAME:'):
+                        current_pkg.name = line.split(':', 1)[1].strip()
+                    elif line.startswith('CATEGORY:'):
+                        current_pkg.category = line.split(':', 1)[1].strip()
+                    elif line.startswith('ARCH:'):
+                        current_pkg.arch = line.split(':', 1)[1].strip()
+                    elif line.startswith('VERSION:'):
+                        current_pkg.version = line.split(':', 1)[1].strip()
+                    elif line.startswith('VENDOR:'):
+                        current_pkg.vendor = line.split(':', 1)[1].strip()
+                    elif line.startswith('INSTDATE:'):
+                        current_pkg.install_date = line.split(':', 1)[1].strip()
+                    elif line.startswith('STATUS:'):
+                        current_pkg.status = line.split(':', 1)[1].strip()
+                    elif line.startswith('DESC:'):
+                        current_pkg.description = line.split(':', 1)[1].strip()
+                    elif 'installed pathnames' in line:
+                        current_pkg.files_count = line.split()[0]
+                    elif 'blocks used' in line:
+                        current_pkg.blocks_used = line.split()[0]
+
+        # Add last package
+        if current_pkg:
+            packages.append(current_pkg)
+
+        return packages
+
+    def parse_zones(self) -> List[Zone]:
+        """Parse Solaris zone configuration"""
+        zones = []
+
+        # Parse zoneadm list output for basic info
+        zoneadm_file = self.bundle_path / "sysconfig" / "zoneadm-list-cv.out"
+        zone_dict = {}
+
+        if zoneadm_file.exists():
+            with open(zoneadm_file, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    # Skip header
+                    if 'ID NAME' in line or 'STATUS' in line:
+                        continue
+
+                    parts = line.split()
+                    if len(parts) >= 6:
+                        zone = Zone(
+                            zone_id=parts[0] if parts[0] != '-' else "",
+                            name=parts[1],
+                            status=parts[2],
+                            path=parts[3],
+                            brand=parts[4],
+                            ip_type=parts[5]
+                        )
+                        zone_dict[zone.name] = zone
+
+        # Parse zonecfg info files for detailed configuration
+        zonecfg_files = list(self.bundle_path.glob("sysconfig/zonecfg-z-*-info.out"))
+        for zonecfg_file in zonecfg_files:
+            # Extract zone name from filename
+            match = re.search(r'zonecfg-z-(.+?)-info\.out', zonecfg_file.name)
+            if not match:
+                continue
+
+            zone_name = match.group(1)
+            zone = zone_dict.get(zone_name)
+            if not zone:
+                zone = Zone(name=zone_name)
+                zone_dict[zone_name] = zone
+
+            with open(zonecfg_file, 'r', encoding='utf-8', errors='ignore') as f:
+                current_section = None
+                fs_data = {}
+                net_data = {}
+
+                for line in f:
+                    line = line.strip()
+
+                    if line.startswith('zonename:'):
+                        zone.name = line.split(':', 1)[1].strip()
+                    elif line.startswith('zonepath:'):
+                        zone.path = line.split(':', 1)[1].strip()
+                    elif line.startswith('autoboot:'):
+                        zone.autoboot = line.split(':', 1)[1].strip()
+                    elif line.startswith('pool:'):
+                        zone.pool = line.split(':', 1)[1].strip()
+                    elif line == 'fs:':
+                        if fs_data:
+                            zone.filesystems.append(ZoneFilesystem(**fs_data))
+                        fs_data = {}
+                        current_section = 'fs'
+                    elif line == 'net:':
+                        if net_data:
+                            zone.networks.append(ZoneNetwork(**net_data))
+                        net_data = {}
+                        current_section = 'net'
+                    elif current_section == 'fs' and ':' in line:
+                        key, value = line.split(':', 1)
+                        key = key.strip()
+                        value = value.strip()
+                        if key == 'dir':
+                            fs_data['dir'] = value
+                        elif key == 'special':
+                            fs_data['special'] = value
+                        elif key == 'type':
+                            fs_data['type'] = value
+                    elif current_section == 'net' and ':' in line:
+                        key, value = line.split(':', 1)
+                        key = key.strip()
+                        value = value.strip()
+                        if key == 'address':
+                            net_data['address'] = value
+                            zone.ip_addresses.append(value.split('/')[0])
+                        elif key == 'physical':
+                            net_data['physical'] = value
+                        elif key == 'defrouter':
+                            net_data['defrouter'] = value
+
+                # Add last items
+                if fs_data and 'dir' in fs_data:
+                    zone.filesystems.append(ZoneFilesystem(**fs_data))
+                if net_data and net_data:
+                    zone.networks.append(ZoneNetwork(**net_data))
+
+        zones = list(zone_dict.values())
+        # Sort: global first, then running, then configured, then installed, then others, then by name
+        status_priority = {'running': 1, 'configured': 2, 'installed': 3}
+        zones.sort(key=lambda z: (
+            z.name != 'global',  # Global zone first
+            status_priority.get(z.status, 99),  # Then by status priority
+            z.name  # Then alphabetically by name
+        ))
+        return zones
+
+    def parse_luns_from_luxadm(self) -> Dict[str, SANLun]:
+        """Parse luxadm probe output to build physical LUN map with all paths"""
+        # Key: (node_wwn, lun_hex) -> SANLun object
+        physical_luns = {}
+
+        probe_file = self.bundle_path / "disks" / "luxadm_probe_-p.out"
+        if not probe_file.exists():
+            return physical_luns
+
+        with open(probe_file, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+
+        current_node_wwn = None
+        i = 0
+
+        while i < len(lines):
+            line = lines[i].strip()
+
+            # Match: "Node WWN:50060160c8e00f85  Device Type:Disk device"
+            node_match = re.match(r'Node WWN:([0-9a-fA-F]+)', line, re.IGNORECASE)
+            if node_match:
+                current_node_wwn = node_match.group(1).lower()
+                i += 1
+                continue
+
+            # Match logical path: "Logical Path:/dev/rdsk/c1t5006016D48E00F85d0s2"
+            path_match = re.match(r'Logical Path:(/dev/r?dsk/(c\d+t([0-9A-F]+)d(\d+))s\d+)', line, re.IGNORECASE)
+            if path_match and current_node_wwn:
+                logical_path = path_match.group(1)
+                os_device = path_match.group(2)  # e.g., c1t5006016D48E00F85d0
+                target_wwn = path_match.group(3).lower()  # Target port WWN
+                lun_dec = int(path_match.group(4))  # LUN number in decimal
+
+                # Read next line for physical path
+                if i + 1 < len(lines) and lines[i + 1].strip().startswith('Physical Path:'):
+                    i += 2  # Skip "Physical Path:" line
+                    if i < len(lines):
+                        physical_path = lines[i].strip()
+
+                        # Extract HBA device path and LUN hex from physical path
+                        # Example: /devices/pci@0,600000/pci@0/pci@9/lpfc@0/fp@0,0/ssd@w5006016d48e00f85,0:c,raw
+                        hba_match = re.match(r'(/devices/.+?/fp@\d+,\d+)/ssd@w[0-9a-fA-F]+,([0-9a-fA-F]+):', physical_path)
+                        if hba_match:
+                            hba_device_path = hba_match.group(1)
+                            lun_hex = hba_match.group(2)  # LUN in hex (0, 1, a, b, etc.)
+
+                            # Create or get physical LUN
+                            lun_key = (current_node_wwn, lun_hex)
+                            if lun_key not in physical_luns:
+                                physical_luns[lun_key] = SANLun(
+                                    node_wwn=current_node_wwn,
+                                    lun_hex=lun_hex,
+                                    lun_decimal=int(lun_hex, 16)
+                                )
+
+                            # Add this path to the LUN
+                            path = FCPath(
+                                os_device=os_device,
+                                logical_path=logical_path,
+                                physical_path=physical_path,
+                                hba_device_path=hba_device_path,
+                                target_port_wwn=target_wwn,
+                                lun_hex=lun_hex
+                            )
+                            physical_luns[lun_key].paths.append(path)
+                            if os_device not in physical_luns[lun_key].os_devices:
+                                physical_luns[lun_key].os_devices.append(os_device)
+
+            i += 1
+
+        return physical_luns
+
+    def enrich_luns_from_format(self, physical_luns: Dict[str, SANLun]) -> List[SANLun]:
+        """Enrich physical LUNs with vendor/size info from format output"""
+        format_file = self.bundle_path / "disks" / "format.out"
+        if not format_file.exists():
+            return list(physical_luns.values())
+
+        # Build a reverse map: os_device -> (node_wwn, lun_hex)
+        device_to_lun = {}
+        for (node_wwn, lun_hex), lun in physical_luns.items():
+            for os_dev in lun.os_devices:
+                device_to_lun[os_dev] = (node_wwn, lun_hex)
+
+        with open(format_file, 'r', encoding='utf-8', errors='ignore') as f:
+            lines = f.readlines()
+
+        i = 0
+        while i < len(lines):
+            line = lines[i].strip()
+
+            # Match LUN entry: "2. c1t5006016D48E00F85d0 <drive type unknown>"
+            # or "3. c1t5006016D48E00F85d1 <EMC-SYMMETRIX-5874 cyl 65533 alt 2 hd 30 sec 266>"
+            match = re.match(r'\s*\d+\.\s+(c\d+t[0-9A-F]+d\d+)\s+<(.+)>', line, re.IGNORECASE)
+            if match:
+                os_device = match.group(1)
+                desc = match.group(2)
+
+                # Find the corresponding physical LUN
+                if os_device in device_to_lun:
+                    lun_key = device_to_lun[os_device]
+                    lun = physical_luns[lun_key]
+
+                    # Only update if not already set (use first matching device's info)
+                    if not lun.vendor:
+                        # Parse description
+                        if 'drive type unknown' in desc.lower():
+                            # Could be gatekeeper or failed disk
+                            lun.vendor = "Unknown"
+                            lun.product = "UNKNOWN"
+                            # Will determine if gatekeeper or failed after parsing geometry
+                            lun.is_failed = True  # Assume failed until proven otherwise
+                        else:
+                            # Parse vendor, product, and geometry
+                            # Format: "EMC-SYMMETRIX-5874 cyl 65533 alt 2 hd 30 sec 266"
+                            parts = desc.split()
+                            if len(parts) > 0:
+                                # Vendor-Product-Model
+                                vendor_parts = parts[0].split('-')
+                                if len(vendor_parts) >= 2:
+                                    lun.vendor = vendor_parts[0]
+                                    lun.product = vendor_parts[1]
+                                    if len(vendor_parts) >= 3:
+                                        lun.model = vendor_parts[2]
+
+                                # Extract geometry
+                                try:
+                                    if 'cyl' in desc:
+                                        cyl_idx = desc.find('cyl')
+                                        cyl_str = desc[cyl_idx:].split()[1]
+                                        lun.cylinders = int(cyl_str)
+
+                                    if 'hd' in desc:
+                                        hd_idx = desc.find('hd')
+                                        hd_str = desc[hd_idx:].split()[1]
+                                        lun.heads = int(hd_str)
+
+                                    if 'sec' in desc:
+                                        sec_idx = desc.find('sec')
+                                        sec_str = desc[sec_idx:].split()[1]
+                                        lun.sectors = int(sec_str)
+
+                                    # Calculate size in MB
+                                    if lun.cylinders and lun.heads and lun.sectors:
+                                        size_bytes = lun.cylinders * lun.heads * lun.sectors * 512
+                                        lun.size_mb = size_bytes / (1024 * 1024)
+
+                                        # Gatekeeper detection: EMC SYMMETRIX LUNs ~1MB (typically < 5MB)
+                                        if lun.vendor == "EMC" and lun.product == "SYMMETRIX" and lun.size_mb < 5.0:
+                                            lun.is_gatekeeper = True
+                                            lun.is_failed = False
+                                        else:
+                                            lun.is_failed = False  # Has valid geometry, not failed
+                                except (ValueError, IndexError):
+                                    pass
+
+                        # Special case: "drive type unknown" with valid luxadm paths is likely gatekeeper
+                        if lun.is_failed and len(lun.paths) > 0:
+                            lun.vendor = "EMC"
+                            lun.product = "GATEKEEPER"
+                            lun.is_gatekeeper = True
+                            lun.is_failed = False
+
+            i += 1
+
+        return list(physical_luns.values())
+
+    def parse_hba_ports(self) -> List[HBAPort]:
+        """Parse HBA port information from luxadm output"""
+        ports = []
+        port_file = self.bundle_path / "disks" / "luxadm_-e_port.out"
+
+        if not port_file.exists():
+            return ports
+
+        with open(port_file, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                line = line.strip()
+
+                # Match: /devices/pci@0,600000/pci@0/pci@9/lpfc@0/fp@0,0:devctl             CONNECTED
+                match = re.match(r'(/devices/.+?):devctl\s+(CONNECTED|NOT CONNECTED)', line)
+                if match:
+                    device_path = match.group(1)
+                    status = match.group(2)
+
+                    # Extract port number from device path
+                    port_match = re.search(r'/fp@(\d+)', device_path)
+                    port_number = int(port_match.group(1)) if port_match else 0
+
+                    # Extract PCI slot info
+                    pci_match = re.search(r'pci@([^/]+)', device_path)
+                    pci_slot = pci_match.group(1) if pci_match else ""
+
+                    port = HBAPort(
+                        device_path=device_path,
+                        port_wwn="",  # Will be filled from fcinfo or dump_map
+                        node_wwn="",
+                        status=status,
+                        port_number=port_number,
+                        pci_slot=pci_slot
+                    )
+                    ports.append(port)
+
+        return ports
+
+    def parse_vxvm_os_device_map(self) -> Dict[str, str]:
+        """Parse vxdisk-list to map VxVM da_name to OS device name"""
+        device_map = {}
+        vxdisk_file = self.bundle_path / "disks" / "vxvm" / "vxdisk-list.out"
+
+        if not vxdisk_file.exists():
+            return device_map
+
+        with open(vxdisk_file, 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                # Skip header line
+                if 'DEVICE' in line and 'TYPE' in line:
+                    continue
+
+                parts = line.split()
+                # Format: DEVICE TYPE DISK GROUP STATUS OS_NATIVE_NAME ATTR
+                # Example: emc_clariion0_437 auto:cdsdisk hsd2005_dg01 hsd2005_dg online thinrclm c2t5006016448E00F85d4s2 tprclm ssd, ssd
+                if len(parts) >= 7:
+                    da_name = parts[0]  # e.g., emc_clariion0_437
+                    os_native_name = parts[6]  # e.g., c2t5006016448E00F85d4s2
+
+                    # Remove slice suffix (s2, s0, etc.) to get base os_device
+                    if 's' in os_native_name and os_native_name[-1].isdigit():
+                        base_device = os_native_name.rsplit('s', 1)[0]  # e.g., c2t5006016448E00F85d4
+                        device_map[da_name] = base_device
+
+        return device_map
+
+
 
 class HealthAnalyzer:
     """Analyzes Explorer data and identifies health issues"""
@@ -1114,7 +2290,7 @@ class HealthAnalyzer:
         self.hba_errors = []
 
     def parse_all_message_files(self) -> List[DiskEvent]:
-        """Parse all message files including rotated logs"""
+        """Parse all message files including rotated logs with context"""
         all_events = []
 
         # Find all message files (including rotated ones)
@@ -1133,19 +2309,36 @@ class HealthAnalyzer:
                 if not verbatim:
                     continue
 
-                # Parse each log line
-                for line in verbatim.split('\n'):
+                # Parse log lines with context (3 lines before and after)
+                lines = verbatim.split('\n')
+                context_window = 3  # Number of lines before/after to capture
+
+                for idx, line in enumerate(lines):
                     if not line.strip():
                         continue
 
                     event = self.parse_disk_event_line(line, msg_file)
                     if event:
+                        # Capture context lines before
+                        start_idx = max(0, idx - context_window)
+                        event.context_before = [
+                            lines[i].strip() for i in range(start_idx, idx)
+                            if lines[i].strip()
+                        ]
+
+                        # Capture context lines after
+                        end_idx = min(len(lines), idx + context_window + 1)
+                        event.context_after = [
+                            lines[i].strip() for i in range(idx + 1, end_idx)
+                            if lines[i].strip()
+                        ]
+
                         all_events.append(event)
 
         return all_events
 
     def parse_disk_event_line(self, line: str, source_file: str) -> Optional[DiskEvent]:
-        """Parse a single log line for disk-related events"""
+        """Parse a single log line for disk-related events with explanations"""
         # Match various disk error patterns
 
         # Pattern: "drive offline" messages
@@ -1177,7 +2370,8 @@ class HealthAnalyzer:
                 wwn=wwn,
                 event_type='offline',
                 message=line.strip(),
-                source_file=source_file
+                source_file=source_file,
+                explanation="Disk went offline - indicates complete loss of connectivity to the disk. This is a CRITICAL issue that can cause data unavailability or corruption. Common causes include: FC cable failure, SAN switch port issues, disk controller failure, or storage array problems. Immediate investigation required."
             )
 
         # Check for SCSI warnings
@@ -1190,13 +2384,16 @@ class HealthAnalyzer:
             wwn_match = re.search(r'@w([0-9a-fA-F]+)', line)
             wwn = wwn_match.group(1) if wwn_match else ""
 
-            # Determine event type
+            # Determine event type and explanation
             if 'offline' in line.lower():
                 event_type = 'offline'
+                explanation = "SCSI subsystem reported device offline - the kernel detected the disk is no longer accessible. This triggers I/O failures and can impact running applications. Check physical connections, HBA status, and SAN fabric."
             elif 'error' in line.lower():
                 event_type = 'error'
+                explanation = "SCSI error detected - indicates communication problems between the host and storage device. May be transient or symptomatic of hardware failure. Review error counts and investigate if errors persist."
             else:
                 event_type = 'warning'
+                explanation = "SCSI warning logged - potential issue detected with disk communication. While not immediately critical, warnings can indicate degrading hardware or intermittent connectivity issues that may escalate."
 
             event = DiskEvent(
                 timestamp=timestamp,
@@ -1204,7 +2401,8 @@ class HealthAnalyzer:
                 wwn=wwn,
                 event_type=event_type,
                 message=line.strip(),
-                source_file=source_file
+                source_file=source_file,
+                explanation=explanation
             )
 
         # Check for I/O errors
@@ -1213,12 +2411,49 @@ class HealthAnalyzer:
             device_match = re.search(r'(sd\d+|c\d+t\S+d\d+)', line)
             device_name = device_match.group(1) if device_match else "unknown"
 
+            # Determine specific I/O error type
+            if 'read error' in line.lower():
+                explanation = "Disk READ error - failed to read data from the disk. This can indicate bad sectors, failing disk media, or controller issues. Data integrity may be at risk. Run diagnostics and consider disk replacement if errors persist."
+            elif 'write error' in line.lower():
+                explanation = "Disk WRITE error - failed to write data to the disk. This is CRITICAL as it can cause data loss or corruption. Common causes: bad sectors, full disk, write-protected media, or hardware failure. Immediate action required."
+            else:
+                explanation = "Generic I/O error - the system failed to complete a read or write operation. This indicates problems with data transfer between the system and storage. Investigate disk health, connections, and storage array status."
+
             event = DiskEvent(
                 timestamp=timestamp,
                 device_name=device_name,
                 event_type='io_error',
                 message=line.strip(),
-                source_file=source_file
+                source_file=source_file,
+                explanation=explanation
+            )
+
+        # Check for transport errors
+        elif 'transport' in line.lower() and 'error' in line.lower():
+            device_match = re.search(r'(sd\d+|c\d+t\S+d\d+)', line)
+            device_name = device_match.group(1) if device_match else "unknown"
+
+            event = DiskEvent(
+                timestamp=timestamp,
+                device_name=device_name,
+                event_type='transport_error',
+                message=line.strip(),
+                source_file=source_file,
+                explanation="Storage transport error - problem with the communication layer between host and storage (FC, iSCSI, SAS). This indicates issues with cables, HBAs, switches, or storage ports. Check physical connections and SAN infrastructure."
+            )
+
+        # Check for timeout errors
+        elif 'timeout' in line.lower() and ('disk' in line.lower() or 'scsi' in line.lower() or 'sd' in line):
+            device_match = re.search(r'(sd\d+|c\d+t\S+d\d+)', line)
+            device_name = device_match.group(1) if device_match else "unknown"
+
+            event = DiskEvent(
+                timestamp=timestamp,
+                device_name=device_name,
+                event_type='timeout',
+                message=line.strip(),
+                source_file=source_file,
+                explanation="I/O timeout - the system gave up waiting for a response from the storage device. This can indicate severely degraded storage performance, overloaded storage arrays, or connectivity issues. May cause application hangs and poor performance."
             )
 
         return event
@@ -1253,10 +2488,9 @@ class HealthAnalyzer:
 
         # Assign severity based on event counts and types
         for analysis in analyses:
-            if analysis.event_types.get('offline', 0) > 10:
+            # ANY offline event is critical - indicates complete loss of connectivity
+            if analysis.event_types.get('offline', 0) > 0:
                 analysis.severity = 'critical'
-            elif analysis.event_types.get('offline', 0) > 0:
-                analysis.severity = 'warning'
             elif analysis.event_types.get('error', 0) > 5:
                 analysis.severity = 'critical'
             elif analysis.event_types.get('error', 0) > 0:
@@ -1455,8 +2689,12 @@ class HealthAnalyzer:
         system_info = self.parser.parse_system_info()
 
         print("Parsing VxVM disk group configurations...")
-        self.vxvm_disk_groups = self.parser.parse_vxvm_disk_groups()
+        self.vxvm_disk_groups = self.parser.parse_vxvm_detailed_hierarchy()
         print(f"  Found {len(self.vxvm_disk_groups)} disk group(s)")
+
+        print("Parsing VCS resource groups...")
+        vcs_resource_groups = self.parser.parse_vcs_resource_groups()
+        print(f"  Found {len(vcs_resource_groups)} VCS resource group(s)")
 
         print("Parsing FC HBA link errors...")
         self.hba_errors = self.parser.parse_hba_link_errors()
@@ -1492,11 +2730,53 @@ class HealthAnalyzer:
         filesystem_usage = self.parser.parse_df()
         print(f"  Found usage data for {len(filesystem_usage)} filesystem(s)")
 
+        print("Parsing SAN LUN mapping from luxadm...")
+        physical_luns_dict = self.parser.parse_luns_from_luxadm()
+        print(f"  Found {len(physical_luns_dict)} physical LUN(s) from luxadm")
+
+        print("Enriching LUN information from format output...")
+        san_luns = self.parser.enrich_luns_from_format(physical_luns_dict)
+        total_paths = sum(len(lun.paths) for lun in san_luns)
+        print(f"  Total {total_paths} path(s) mapped to {len(san_luns)} LUN(s)")
+
+        gatekeeper_count = sum(1 for lun in san_luns if lun.is_gatekeeper)
+        failed_count = sum(1 for lun in san_luns if lun.is_failed)
+        if gatekeeper_count > 0:
+            print(f"  Detected {gatekeeper_count} gatekeeper LUN(s)")
+        if failed_count > 0:
+            print(f"  WARNING: {failed_count} failed/offline LUN(s) detected")
+
+        print("Parsing HBA ports...")
+        hba_ports = self.parser.parse_hba_ports()
+        print(f"  Found {len(hba_ports)} HBA port(s)")
+
         print("Building storage topology...")
         storage_topology = self.parser.build_storage_topology(
             filesystems, svm_devices, svm_replicas, self.vxvm_disk_groups, filesystem_usage
         )
+        storage_topology.san_luns = san_luns
+        storage_topology.hba_ports = hba_ports
         print(f"  Mapped {len(storage_topology.filesystems)} filesystem(s) to storage")
+
+        print("Parsing network configuration...")
+        network_interfaces = self.parser.parse_network_config()
+        print(f"  Found {len(network_interfaces)} network interface(s)")
+
+        print("Parsing performance metrics...")
+        performance_metrics = self.parser.parse_performance_metrics()
+        print(f"  Load average: {performance_metrics.load_avg_1min}, {performance_metrics.load_avg_5min}, {performance_metrics.load_avg_15min}")
+
+        print("Parsing security events...")
+        security_events = self.parser.parse_security_events()
+        print(f"  Found {len(security_events)} security event(s)")
+
+        print("Parsing package information...")
+        packages = self.parser.parse_packages()
+        print(f"  Found {len(packages)} installed package(s)")
+
+        print("Parsing zone configuration...")
+        zones = self.parser.parse_zones()
+        print(f"  Found {len(zones)} zone(s)")
 
         print("Generating health issues...")
         all_issues = []
@@ -1518,21 +2798,108 @@ class HealthAnalyzer:
             issues=all_issues,
             disk_analyses=disk_analyses,
             storage_topology=storage_topology,
+            network_interfaces=network_interfaces,
+            zones=zones,
+            performance_metrics=performance_metrics,
+            security_events=security_events,
+            packages=packages,
+            vcs_resource_groups=vcs_resource_groups,
             bundle_path=str(self.parser.bundle_path)
         )
+
+
+def is_archive(path: str) -> bool:
+    """Check if the path is a compressed archive"""
+    path_lower = path.lower()
+    return (
+        path_lower.endswith('.tar.gz') or
+        path_lower.endswith('.tgz') or
+        path_lower.endswith('.tar.bz2') or
+        path_lower.endswith('.tbz2') or
+        path_lower.endswith('.tar.xz') or
+        path_lower.endswith('.tar') or
+        path_lower.endswith('.zip')
+    )
+
+
+def extract_archive(archive_path: str, extract_to: str) -> str:
+    """
+    Extract archive to specified directory and return the path to the extracted bundle.
+
+    Args:
+        archive_path: Path to the archive file
+        extract_to: Directory to extract to
+
+    Returns:
+        Path to the extracted explorer bundle directory
+    """
+    print(f"Extracting archive: {archive_path}")
+
+    archive_path_obj = Path(archive_path)
+    if not archive_path_obj.exists():
+        raise FileNotFoundError(f"Archive not found: {archive_path}")
+
+    # Extract based on file type
+    if archive_path.lower().endswith('.zip'):
+        with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+            zip_ref.extractall(extract_to)
+            print(f"  Extracted ZIP archive to: {extract_to}")
+    elif tarfile.is_tarfile(archive_path):
+        with tarfile.open(archive_path, 'r:*') as tar_ref:
+            tar_ref.extractall(extract_to)
+            print(f"  Extracted TAR archive to: {extract_to}")
+    else:
+        raise ValueError(f"Unsupported archive format: {archive_path}")
+
+    # Find the explorer bundle directory in the extracted content
+    # Explorer bundles typically have a directory structure like: explorer.*.hostname-date
+    extract_path = Path(extract_to)
+
+    # Look for explorer bundle directory
+    explorer_dirs = list(extract_path.glob("explorer.*"))
+    if explorer_dirs:
+        bundle_dir = explorer_dirs[0]
+        print(f"  Found explorer bundle: {bundle_dir.name}")
+        return str(bundle_dir)
+
+    # If no explorer directory found, check if we extracted directly into a bundle structure
+    # (some archives might not have a top-level explorer directory)
+    if (extract_path / "disks").exists() or (extract_path / "etc").exists():
+        print(f"  Using extracted directory as bundle: {extract_path}")
+        return str(extract_path)
+
+    # If still nothing found, return the extract path and let the parser handle it
+    print(f"  WARNING: Could not identify explorer bundle structure, using: {extract_path}")
+    return str(extract_path)
 
 
 def main():
     """Main entry point"""
     if len(sys.argv) < 2:
-        print("Usage: explorer_analyzer.py <path_to_explorer_bundle>")
+        print("Usage: explorer_analyzer.py <path_to_explorer_bundle_or_archive>")
+        print("\nSupported formats:")
+        print("  - Uncompressed directory")
+        print("  - .tar.gz, .tgz")
+        print("  - .tar.bz2, .tbz2")
+        print("  - .tar.xz, .tar")
+        print("  - .zip")
         print("\nExample:")
         print("  explorer_analyzer.py test_data/explorer.8501c638.hsd0003-2025.10.21.08.00")
+        print("  explorer_analyzer.py archives/explorer.tar.gz")
         sys.exit(1)
 
-    bundle_path = sys.argv[1]
+    input_path = sys.argv[1]
+    temp_dir = None
+    bundle_path = input_path
 
     try:
+        # Check if input is an archive and extract if needed
+        if is_archive(input_path):
+            temp_dir = tempfile.mkdtemp(prefix="explorer_extract_")
+            print(f"Created temporary directory: {temp_dir}")
+            bundle_path = extract_archive(input_path, temp_dir)
+            print(f"Using extracted bundle: {bundle_path}\n")
+
         # Parse the bundle
         parser = ExplorerParser(bundle_path)
         analyzer = HealthAnalyzer(parser)
@@ -1654,6 +3021,12 @@ def main():
         import traceback
         traceback.print_exc()
         sys.exit(1)
+    finally:
+        # Clean up temporary directory if it was created
+        if temp_dir and os.path.exists(temp_dir):
+            print(f"\nCleaning up temporary directory: {temp_dir}")
+            shutil.rmtree(temp_dir)
+            print("Cleanup complete.")
 
 
 if __name__ == "__main__":
