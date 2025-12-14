@@ -11,9 +11,25 @@ import tarfile
 import zipfile
 import tempfile
 import shutil
+import atexit
 from pathlib import Path
 from datetime import datetime
 from explorer_analyzer import ExplorerParser, HealthAnalyzer, HealthReport, HealthIssue
+
+# Global list to track temp directories for cleanup
+_temp_dirs_to_cleanup = []
+
+def cleanup_temp_dirs():
+    """Clean up any remaining temporary directories"""
+    for temp_dir in _temp_dirs_to_cleanup:
+        try:
+            if os.path.exists(temp_dir):
+                shutil.rmtree(temp_dir)
+        except Exception:
+            pass  # Ignore cleanup errors
+
+# Register cleanup function to run on exit
+atexit.register(cleanup_temp_dirs)
 
 
 class HTMLReportGenerator:
@@ -31,131 +47,273 @@ class HTMLReportGenerator:
         """Generate CSS styles for the report"""
         return """
         <style>
-            :root {
-                /* Light mode colors (for reference when switched) */
-                --bg-primary: #f5f5f5;
-                --bg-secondary: white;
-                --bg-tertiary: #f8f9fa;
-                --text-primary: #333;
-                --text-secondary: #666;
-                --border-color: #ddd;
-                --shadow: rgba(0,0,0,0.1);
-                --table-border: #e0e0e0;
-            }
-
-            /* Dark mode colors (default) */
-            body {
-                --bg-primary: #1a1a1a;
-                --bg-secondary: #2d2d2d;
-                --bg-tertiary: #383838;
-                --text-primary: #e0e0e0;
-                --text-secondary: #b0b0b0;
-                --border-color: #444;
-                --shadow: rgba(0,0,0,0.4);
-                --table-border: #404040;
-            }
-
-            /* Light mode override */
-            body.light-mode {
-                --bg-primary: #f5f5f5;
-                --bg-secondary: white;
-                --bg-tertiary: #f8f9fa;
-                --text-primary: #333;
-                --text-secondary: #666;
-                --border-color: #ddd;
-                --shadow: rgba(0,0,0,0.1);
-                --table-border: #e0e0e0;
-            }
-
             * {
                 margin: 0;
                 padding: 0;
                 box-sizing: border-box;
             }
 
-            body {
-                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-                line-height: 1.6;
-                color: var(--text-primary);
-                background-color: var(--bg-primary);
-                padding: 20px;
-                transition: background-color 0.3s ease, color 0.3s ease;
+            :root {
+                --bg-primary: #1e1e1e;
+                --bg-secondary: #2d2d2d;
+                --bg-tertiary: #3e3e3e;
+                --text-primary: #e0e0e0;
+                --text-secondary: #b0b0b0;
+                --border-color: #4a4a4a;
+                --accent-color: #0078d4;
+                --accent-hover: #1084d8;
+                --button-text: #e0e0e0;
+                --shadow: rgba(0,0,0,0.4);
+                --table-border: #404040;
             }
 
-            .container {
-                max-width: 1200px;
-                margin: 0 auto;
+            body.light-mode {
+                --bg-primary: #ffffff;
+                --bg-secondary: #f5f5f5;
+                --bg-tertiary: #e8e8e8;
+                --text-primary: #1e1e1e;
+                --text-secondary: #4a4a4a;
+                --border-color: #d0d0d0;
+                --accent-color: #0078d4;
+                --accent-hover: #1084d8;
+                --button-text: #1e1e1e;
+                --shadow: rgba(0,0,0,0.1);
+                --table-border: #e0e0e0;
+            }
+
+            body {
+                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+                background-color: var(--bg-primary);
+                color: var(--text-primary);
+                overflow: hidden;
+            }
+
+            /* Main Report Container */
+            #main-report {
+                display: flex;
+                height: 100vh;
+                flex-direction: column;
+            }
+
+            /* Top Bar - System Info */
+            .system-info-bar {
                 background-color: var(--bg-secondary);
-                box-shadow: 0 0 20px var(--shadow);
+                border-bottom: 2px solid var(--border-color);
+                padding: 15px 20px;
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 10px;
+            }
+
+            .system-info {
+                display: flex;
+                gap: 25px;
+                flex-wrap: wrap;
+            }
+
+            .info-item {
+                display: flex;
+                flex-direction: column;
+            }
+
+            .info-label {
+                font-size: 10px;
+                color: var(--text-secondary);
+                text-transform: uppercase;
+                letter-spacing: 0.5px;
+                margin-bottom: 2px;
+            }
+
+            .info-value {
+                font-size: 13px;
+                font-weight: 600;
+                color: var(--text-primary);
+            }
+
+            .control-buttons {
+                display: flex;
+                gap: 10px;
+            }
+
+            .theme-toggle {
+                background-color: var(--bg-tertiary);
+                border: 1px solid var(--border-color);
+                color: var(--text-primary);
+                padding: 8px 16px;
+                border-radius: 4px;
+                cursor: pointer;
+                transition: background-color 0.3s;
+                font-size: 14px;
+            }
+
+            .theme-toggle:hover {
+                background-color: var(--accent-color);
+                color: white;
+            }
+
+            /* Main Content Area */
+            .content-wrapper {
+                display: flex;
+                flex: 1;
+                overflow: hidden;
+            }
+
+            /* Navigation Pane */
+            .nav-pane {
+                width: 180px;
+                background-color: var(--bg-secondary);
+                border-right: 2px solid var(--border-color);
+                overflow-y: auto;
+                padding: 8px;
+            }
+
+            .nav-button {
+                width: 100%;
+                background-color: var(--bg-tertiary);
+                color: var(--button-text);
+                border: 1px solid var(--border-color);
+                padding: 10px 8px;
+                margin-bottom: 6px;
+                text-align: left;
+                cursor: pointer;
+                border-radius: 4px;
+                transition: all 0.3s;
+                font-size: 12px;
+                line-height: 1.4;
+            }
+
+            .nav-button:hover {
+                background-color: var(--accent-color);
+                color: white;
+                transform: translateX(4px);
+            }
+
+            .nav-button.active {
+                background-color: var(--accent-color);
+                color: white;
+            }
+
+            /* Middle Content Pane */
+            .content-pane {
+                flex: 1;
+                background-color: var(--bg-primary);
+                overflow-y: auto;
+                padding: 20px;
+            }
+
+            .content-placeholder {
+                color: var(--text-secondary);
+                font-size: 18px;
+                text-align: center;
+                margin-top: 100px;
+            }
+
+            .module-content {
+                color: var(--text-primary);
+            }
+
+            /* Collapsible sections (within modules) */
+            .collapsible-section {
+                margin-bottom: 20px;
+                border: 1px solid var(--border-color);
                 border-radius: 8px;
                 overflow: hidden;
             }
 
-            header {
+            .collapsible-header {
                 background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
                 color: white;
-                padding: 30px;
-                text-align: center;
-                position: relative;
-            }
-
-            .theme-toggle {
-                position: absolute;
-                top: 30px;
-                right: 30px;
-                background: rgba(255,255,255,0.2);
-                border: 2px solid rgba(255,255,255,0.3);
-                color: white;
-                padding: 8px 16px;
-                border-radius: 20px;
+                padding: 15px 20px;
                 cursor: pointer;
-                font-size: 0.9em;
-                transition: all 0.3s ease;
                 display: flex;
+                justify-content: space-between;
                 align-items: center;
-                gap: 8px;
+                transition: background 0.3s;
             }
 
-            .theme-toggle:hover {
-                background: rgba(255,255,255,0.3);
-                border-color: rgba(255,255,255,0.5);
+            .collapsible-header:hover {
+                background: linear-gradient(135deg, #764ba2 0%, #667eea 100%);
             }
 
-            .theme-toggle::before {
-                content: '🌙';
-                font-size: 1.2em;
+            .collapsible-header h3 {
+                margin: 0;
+                font-size: 1.3em;
+                color: white;
             }
 
-            body.light-mode .theme-toggle::before {
-                content: '☀️';
+            .collapsible-toggle {
+                font-size: 1.5em;
+                font-weight: bold;
+                color: white;
             }
 
-            header h1 {
-                font-size: 2.5em;
-                margin-bottom: 10px;
+            .collapsible-content {
+                max-height: 0;
+                overflow: hidden;
+                transition: max-height 0.3s ease-out;
+                background: var(--bg-secondary);
+                padding: 0 20px;
             }
 
-            header .subtitle {
+            .collapsible-content.active {
+                max-height: none;
+                padding: 20px;
+            }
+
+            /* Sub-collapsible sections */
+            .sub-collapsible {
+                margin: 10px 0;
+                border: 1px solid var(--border-color);
+                border-radius: 6px;
+                overflow: hidden;
+            }
+
+            .sub-collapsible-header {
+                background: var(--bg-tertiary);
+                color: var(--text-primary);
+                padding: 12px 15px;
+                cursor: pointer;
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                transition: background 0.3s;
+            }
+
+            .sub-collapsible-header:hover {
+                background: var(--accent-color);
+                color: white;
+            }
+
+            .sub-collapsible-header h4 {
+                margin: 0;
                 font-size: 1.1em;
-                opacity: 0.9;
             }
 
-            .content {
-                padding: 30px;
+            .sub-collapsible-content {
+                max-height: 0;
+                overflow: hidden;
+                transition: max-height 0.3s ease-out;
+                background: var(--bg-primary);
+                padding: 0 15px;
             }
 
-            .section {
-                margin-bottom: 40px;
+            .sub-collapsible-content.active {
+                max-height: none;
+                padding: 15px;
             }
 
+            /* Section titles */
             .section-title {
                 font-size: 1.8em;
-                color: #667eea;
-                border-bottom: 3px solid #667eea;
+                color: var(--accent-color);
+                border-bottom: 3px solid var(--accent-color);
                 padding-bottom: 10px;
                 margin-bottom: 20px;
             }
 
+            /* Info grid and cards */
             .info-grid {
                 display: grid;
                 grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
@@ -167,7 +325,7 @@ class HTMLReportGenerator:
                 background: var(--bg-tertiary);
                 padding: 20px;
                 border-radius: 8px;
-                border-left: 4px solid #667eea;
+                border-left: 4px solid var(--accent-color);
             }
 
             .info-card .label {
@@ -184,53 +342,81 @@ class HTMLReportGenerator:
                 color: var(--text-primary);
             }
 
-            .summary-stats {
-                display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-                gap: 15px;
-                margin-bottom: 30px;
+            /* Health scores */
+            .health-score {
+                text-align: center;
+                padding: 30px;
+                border-radius: 12px;
+                font-size: 2em;
+                font-weight: bold;
+                margin: 20px 0;
+                box-shadow: 0 4px 6px var(--shadow);
             }
 
-            .stat-card {
-                text-align: center;
-                padding: 20px;
-                border-radius: 8px;
+            .health-score.excellent {
+                background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
                 color: white;
             }
 
-            .stat-card.critical {
-                background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
-            }
-
-            .stat-card.warning {
-                background: linear-gradient(135deg, #fa709a 0%, #fee140 100%);
-            }
-
-            .stat-card.info {
+            .health-score.good {
                 background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);
+                color: white;
             }
 
-            .stat-card.ok {
-                background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
+            .health-score.fair {
+                background: linear-gradient(135deg, #fa709a 0%, #fee140 100%);
+                color: #333;
             }
 
-            .stat-card .number {
-                font-size: 2.5em;
-                font-weight: bold;
-                display: block;
+            .health-score.poor {
+                background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+                color: white;
             }
 
-            .stat-card .label {
-                font-size: 0.9em;
-                opacity: 0.9;
-                text-transform: uppercase;
-                letter-spacing: 1px;
+            .health-score.critical {
+                background: linear-gradient(135deg, #f5576c 0%, #c62828 100%);
+                color: white;
+                animation: blink-critical 1.5s infinite;
             }
 
-            .issue-list {
-                margin-top: 20px;
+            @keyframes blink-critical {
+                0%, 100% { opacity: 1; }
+                50% { opacity: 0.7; }
             }
 
+            /* Tables */
+            .data-table {
+                width: 100%;
+                border-collapse: collapse;
+                margin: 15px 0;
+            }
+
+            .data-table th {
+                background: var(--accent-color);
+                padding: 10px;
+                text-align: left;
+                border-bottom: 2px solid var(--accent-color);
+                color: #ffffff;
+                font-weight: 600;
+            }
+
+            .data-table td {
+                padding: 8px 10px;
+                border-bottom: 1px solid var(--table-border);
+                color: var(--text-primary);
+            }
+
+            .data-table tr:hover {
+                background: var(--bg-tertiary);
+            }
+
+            /* Light mode table overrides */
+            body.light-mode .data-table th {
+                background: #4a5fc1;
+                color: #ffffff;
+            }
+
+            /* Issues and statuses */
             .issue {
                 background: var(--bg-secondary);
                 border: 1px solid var(--border-color);
@@ -251,614 +437,47 @@ class HTMLReportGenerator:
             }
 
             .issue.info {
-                border-left-color: #00f2fe;
+                border-left-color: #4facfe;
                 background: var(--bg-tertiary);
             }
 
             .issue-header {
                 display: flex;
                 justify-content: space-between;
-                align-items: flex-start;
-                margin-bottom: 15px;
+                align-items: center;
+                margin-bottom: 10px;
             }
 
             .issue-title {
-                font-size: 1.3em;
-                font-weight: 600;
+                font-size: 1.2em;
+                font-weight: bold;
                 color: var(--text-primary);
             }
 
-            .issue-badge {
-                display: inline-block;
-                padding: 5px 15px;
-                border-radius: 20px;
-                font-size: 0.8em;
-                font-weight: 600;
+            .issue-severity {
+                padding: 5px 12px;
+                border-radius: 4px;
+                font-size: 0.9em;
+                font-weight: bold;
                 text-transform: uppercase;
-                letter-spacing: 1px;
             }
 
-            .issue-badge.critical {
+            .issue-severity.critical {
                 background: #f5576c;
                 color: white;
             }
 
-            .issue-badge.warning {
-                background: #ffb900;
-                color: white;
-            }
-
-            .issue-badge.info {
-                background: #00b7c3;
-                color: white;
-            }
-
-            .issue-category {
-                display: inline-block;
-                padding: 3px 10px;
-                background: #e0e0e0;
-                border-radius: 15px;
-                font-size: 0.85em;
-                color: #666;
-                margin-bottom: 10px;
-            }
-
-            .issue-description {
-                color: #555;
-                margin-bottom: 15px;
-                line-height: 1.8;
-            }
-
-            .issue-recommendation {
-                background: #f0f7ff;
-                border-left: 3px solid #4facfe;
-                padding: 15px;
-                margin-bottom: 15px;
-                border-radius: 4px;
-            }
-
-            .issue-recommendation strong {
-                color: #4facfe;
-                display: block;
-                margin-bottom: 5px;
-            }
-
-            .issue-details {
-                background: #fafafa;
-                padding: 15px;
-                border-radius: 4px;
-                font-family: 'Courier New', monospace;
-                font-size: 0.9em;
-                max-height: 300px;
-                overflow-y: auto;
-            }
-
-            .issue-details summary {
-                cursor: pointer;
-                font-weight: 600;
-                margin-bottom: 10px;
-                color: #667eea;
-            }
-
-            .issue-details pre {
-                white-space: pre-wrap;
-                word-wrap: break-word;
+            .issue-severity.warning {
+                background: #fee140;
                 color: #333;
-                line-height: 1.4;
             }
 
-            footer {
-                background: #f8f9fa;
-                padding: 20px 30px;
-                text-align: center;
-                color: #666;
-                font-size: 0.9em;
-                border-top: 1px solid #e0e0e0;
-            }
-
-            .no-issues {
-                text-align: center;
-                padding: 60px 20px;
-                color: #43e97b;
-            }
-
-            .no-issues .icon {
-                font-size: 4em;
-                margin-bottom: 20px;
-            }
-
-            .no-issues h3 {
-                font-size: 2em;
-                margin-bottom: 10px;
-            }
-
-            /* Storage Topology Styles */
-            .topology-section {
-                margin-bottom: 30px;
-            }
-
-            .topology-grid {
-                display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
-                gap: 20px;
-                margin-top: 20px;
-            }
-
-            .topology-card {
-                background: #f8f9fa;
-                border-radius: 8px;
-                padding: 20px;
-                border-left: 4px solid #667eea;
-            }
-
-            .topology-card h4 {
-                color: #667eea;
-                margin-bottom: 15px;
-                font-size: 1.2em;
-            }
-
-            .fs-item {
-                background: white;
-                padding: 15px;
-                margin-bottom: 15px;
-                border-radius: 6px;
-                border-left: 3px solid #43e97b;
-            }
-
-            .fs-item.high-usage {
-                border-left-color: #f093fb;
-            }
-
-            .fs-item.critical-usage {
-                border-left-color: #fa709a;
-            }
-
-            .fs-header {
-                font-weight: 600;
-                color: #333;
-                margin-bottom: 8px;
-            }
-
-            .fs-detail {
-                font-size: 0.9em;
-                color: #666;
-                margin: 4px 0;
-            }
-
-            .fs-detail .label {
-                font-weight: 600;
-                color: #555;
-            }
-
-            .storage-tree {
-                margin-left: 15px;
-                font-family: 'Courier New', monospace;
-                font-size: 0.85em;
-                color: #555;
-                line-height: 1.6;
-            }
-
-            .usage-bar {
-                width: 100%;
-                height: 20px;
-                background: #e0e0e0;
-                border-radius: 10px;
-                overflow: hidden;
-                margin-top: 8px;
-            }
-
-            .usage-fill {
-                height: 100%;
-                background: linear-gradient(90deg, #43e97b 0%, #38f9d7 100%);
-                transition: width 0.3s;
-            }
-
-            .usage-fill.high {
-                background: linear-gradient(90deg, #f093fb 0%, #f5576c 100%);
-            }
-
-            .usage-fill.critical {
-                background: linear-gradient(90deg, #fa709a 0%, #fee140 100%);
-            }
-
-            /* SVM Status Indicators */
-            .svm-device {
-                background: white;
-                padding: 15px;
-                margin-bottom: 15px;
-                border-radius: 6px;
-                border-left: 4px solid #43e97b;
-            }
-
-            .svm-device.warning {
-                border-left-color: #f093fb;
-            }
-
-            .svm-device.critical {
-                border-left-color: #fa709a;
-            }
-
-            .status-badge {
-                display: inline-block;
-                padding: 3px 8px;
-                border-radius: 4px;
-                font-size: 0.85em;
-                font-weight: 600;
-                margin-left: 8px;
-            }
-
-            .status-ok {
-                background: #d4edda;
-                color: #155724;
-            }
-
-            .status-warning {
-                background: #fff3cd;
-                color: #856404;
-            }
-
-            .status-critical {
-                background: #f8d7da;
-                color: #721c24;
-            }
-
-            .status-unknown {
-                background: #e2e3e5;
-                color: #383d41;
-            }
-
-            .submirror-item {
-                margin-left: 20px;
-                padding: 10px;
-                margin-top: 8px;
-                background: #f8f9fa;
-                border-radius: 4px;
-                border-left: 3px solid #6c757d;
-            }
-
-            .submirror-item.ok {
-                border-left-color: #28a745;
-            }
-
-            .submirror-item.warning {
-                border-left-color: #ffc107;
-            }
-
-            .submirror-item.critical {
-                border-left-color: #dc3545;
-            }
-
-            /* Collapsible Section Styles */
-            .collapsible-section {
-                margin-bottom: 20px;
-                border: 1px solid var(--border-color);
-                border-radius: 8px;
-                overflow: hidden;
-                background: var(--bg-secondary);
-            }
-
-            .collapsible-header {
-                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                color: white;
-                padding: 15px 20px;
-                cursor: pointer;
-                user-select: none;
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                transition: background 0.3s;
-            }
-
-            .collapsible-header:hover {
-                background: linear-gradient(135deg, #7688f0 0%, #8656b0 100%);
-            }
-
-            .collapsible-header h3 {
-                font-size: 1.3em;
-                margin: 0;
-            }
-
-            .collapsible-toggle {
-                font-size: 1.5em;
-                transition: transform 0.3s;
-            }
-
-            .collapsible-content {
-                padding: 20px;
-                display: none;
-            }
-
-            .collapsible-content.active {
-                display: block;
-            }
-
-            .sub-collapsible {
-                margin: 10px 0;
-                border: 1px solid var(--border-color);
-                border-radius: 4px;
-                background: var(--bg-tertiary);
-            }
-
-            .sub-collapsible-header {
-                background: var(--bg-tertiary);
-                padding: 10px 15px;
-                cursor: pointer;
-                user-select: none;
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                border-radius: 4px;
-                color: var(--text-primary);
-            }
-
-            .sub-collapsible-header:hover {
-                opacity: 0.9;
-            }
-
-            .sub-collapsible-content {
-                padding: 15px;
-                display: none;
-            }
-
-            .sub-collapsible-content.active {
-                display: block;
-            }
-
-            .health-score {
-                font-size: 3em;
-                font-weight: bold;
-                text-align: center;
-                padding: 30px;
-                background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%);
-                color: white;
-                border-radius: 8px;
-                margin-bottom: 20px;
-            }
-
-            .health-score.poor {
-                background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
-            }
-
-            .health-score.fair {
-                background: linear-gradient(135deg, #fa709a 0%, #fee140 100%);
-            }
-
-            .recommendation-item {
-                padding: 15px;
-                margin: 10px 0;
-                border-left: 4px solid #f5576c;
-                background: #fff5f7;
-                border-radius: 4px;
-            }
-
-            .recommendation-item.medium {
-                border-left-color: #fee140;
-                background: #fffef5;
-            }
-
-            .recommendation-item.low {
-                border-left-color: #00f2fe;
-                background: #f5fdff;
-            }
-
-            .data-table {
-                width: 100%;
-                border-collapse: collapse;
-                margin: 15px 0;
-            }
-
-            .data-table th {
-                background: var(--bg-tertiary);
-                padding: 10px;
-                text-align: left;
-                border-bottom: 2px solid #667eea;
-                color: var(--text-primary);
-            }
-
-            .data-table td {
-                padding: 8px 10px;
-                border-bottom: 1px solid var(--table-border);
-                color: var(--text-primary);
-            }
-
-            .data-table tr:hover {
-                background: var(--bg-tertiary);
-            }
-
-            .tree-view {
-                font-family: 'Courier New', monospace;
-                font-size: 0.9em;
-                line-height: 1.8;
-                padding: 15px;
-                background: #fafafa;
-                border-radius: 4px;
-                overflow-x: auto;
-            }
-
-            .error-log {
-                background: #fff5f7;
-                border-left: 4px solid #f5576c;
-                padding: 10px;
-                margin: 8px 0;
-                font-family: 'Courier New', monospace;
-                font-size: 0.85em;
-                border-radius: 4px;
-                white-space: pre-wrap;
-                word-wrap: break-word;
-            }
-
-            .log-entry {
-                background: #fafafa;
-                border-left: 4px solid #f5576c;
-                padding: 12px;
-                margin: 12px 0;
-                border-radius: 4px;
-            }
-
-            .log-explanation {
-                background: #e8f4fd;
-                border-left: 3px solid #4facfe;
-                padding: 10px;
-                margin: 8px 0 12px 0;
-                border-radius: 4px;
-                font-size: 0.9em;
-                line-height: 1.6;
-            }
-
-            .log-explanation strong {
-                color: #2980b9;
-                display: block;
-                margin-bottom: 5px;
-            }
-
-            .log-content {
-                font-family: 'Courier New', monospace;
-                font-size: 0.85em;
-                line-height: 1.6;
-            }
-
-            .log-context {
-                color: #666;
-            }
-
-            .log-flagged {
-                font-weight: bold;
-                color: #000;
-                background: #fff3cd;
-                padding: 2px 0;
-                display: block;
-            }
-
-            .log-timestamp {
-                color: #2c3e50;
-                font-weight: 600;
-                margin-bottom: 8px;
-            }
-
-            /* Storage Mapping Styles */
-            .lun-diagram {
-                margin: 20px 0;
-                padding: 20px;
-                background: #f8f9fa;
-                border-radius: 8px;
-                overflow-x: auto;
-            }
-
-            .lun-row {
-                display: flex;
-                align-items: center;
-                margin: 15px 0;
-                min-height: 60px;
-            }
-
-            .lun-box,
-            .hba-box,
-            .san-port-box,
-            .san-lun-box {
-                padding: 10px 15px;
-                border-radius: 6px;
-                text-align: center;
-                font-size: 0.85em;
-                min-width: 120px;
-                box-shadow: 0 2px 4px rgba(0,0,0,0.1);
-            }
-
-            .lun-box {
-                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                color: white;
-                font-weight: 600;
-            }
-
-            .lun-box.gatekeeper {
-                background: #FFD700 !important;
-                color: #000 !important;
-                font-weight: bold;
-                border: 3px solid #FFA500;
-                animation: gatekeeper-pulse 2s ease-in-out infinite;
-            }
-
-            @keyframes gatekeeper-pulse {
-                0%, 100% {
-                    box-shadow: 0 0 10px rgba(255, 215, 0, 0.8);
-                }
-                50% {
-                    box-shadow: 0 0 20px rgba(255, 215, 0, 1);
-                }
-            }
-
-            .hba-box {
+            .issue-severity.info {
                 background: #4facfe;
                 color: white;
-                font-weight: 600;
             }
 
-            .san-port-box {
-                background: #43e97b;
-                color: white;
-                font-weight: 600;
-            }
-
-            .san-lun-box {
-                background: #fa709a;
-                color: white;
-                font-weight: 600;
-            }
-
-            .connection-line {
-                flex-grow: 1;
-                height: 0;
-                border-top: 2px solid #667eea;
-                margin: 0 10px;
-                position: relative;
-            }
-
-            .connection-line::after {
-                content: '';
-                position: absolute;
-                right: -1px;
-                top: -6px;
-                width: 0;
-                height: 0;
-                border-left: 12px solid #667eea;
-                border-top: 6px solid transparent;
-                border-bottom: 6px solid transparent;
-            }
-
-            .path-group {
-                border: 1px solid #e0e0e0;
-                border-radius: 8px;
-                padding: 15px;
-                margin: 10px 0;
-                background: white;
-            }
-
-            .path-label {
-                font-size: 0.8em;
-                color: #666;
-                margin-bottom: 5px;
-                font-weight: 600;
-            }
-
-            .lun-info-badge {
-                display: inline-block;
-                padding: 3px 8px;
-                margin: 2px;
-                border-radius: 4px;
-                font-size: 0.75em;
-                background: rgba(255,255,255,0.2);
-            }
-
-            .gatekeeper-notice {
-                background: #fff3cd;
-                border-left: 4px solid #ffa500;
-                padding: 12px;
-                margin: 10px 0;
-                border-radius: 4px;
-                font-weight: 600;
-                color: #856404;
-            }
-
-            /* Filesystem utilization color coding - dark mode (default) */
+            /* Filesystem utilization color coding */
             .fs-utilization-good {
                 background: #1e7e34 !important;
                 border-left-color: #28a745 !important;
@@ -900,7 +519,7 @@ class HTMLReportGenerator:
                 color: white !important;
             }
 
-            /* Light mode color overrides - more saturated, darker backgrounds */
+            /* Light mode filesystem utilization */
             body.light-mode .fs-utilization-good {
                 background: #d4edda !important;
                 border-left-color: #28a745 !important;
@@ -941,159 +560,306 @@ class HTMLReportGenerator:
                 color: white !important;
             }
 
-            @keyframes blink-critical {
-                0%, 49% {
-                    opacity: 1;
-                }
-                50%, 100% {
-                    opacity: 0.6;
-                }
+            /* Scrollbar Styling */
+            ::-webkit-scrollbar {
+                width: 10px;
             }
 
-            /* Recommendation color coding */
-            .recommendation-critical {
-                background: #dc143c !important;
-                color: white !important;
-                border-left-color: #8b0000 !important;
-                animation: blink-critical 1.5s infinite;
+            ::-webkit-scrollbar-track {
+                background: var(--bg-secondary);
+            }
+
+            ::-webkit-scrollbar-thumb {
+                background: var(--bg-tertiary);
+                border-radius: 5px;
+            }
+
+            ::-webkit-scrollbar-thumb:hover {
+                background: var(--accent-color);
+            }
+
+            /* Storage mapping styles */
+            .storage-item {
+                margin-bottom: 25px;
                 padding: 15px;
-                margin: 10px 0;
-                border-left: 4px solid #8b0000;
-                border-radius: 4px;
+                background: var(--bg-secondary);
+                border-radius: 8px;
+                border-left: 4px solid var(--accent-color);
             }
 
-            .recommendation-warning {
-                background: #ff8c00 !important;
-                color: white !important;
-                border-left-color: #cc6600 !important;
-                padding: 15px;
-                margin: 10px 0;
-                border-left: 4px solid #cc6600;
-                border-radius: 4px;
-            }
-
-            .recommendation-alert {
-                background: #ffd700 !important;
-                color: #333 !important;
-                border-left-color: #cc9900 !important;
-                padding: 15px;
-                margin: 10px 0;
-                border-left: 4px solid #cc9900;
-                border-radius: 4px;
-            }
-
-            /* Tooltip styles */
-            .tooltip-container {
-                position: relative;
-                display: inline-block;
-                cursor: help;
-            }
-
-            .tooltip-container .tooltip-text {
-                visibility: hidden;
-                opacity: 0;
-                background-color: #2d2d2d;
-                color: #fff;
-                text-align: left;
-                padding: 10px 14px;
-                border-radius: 6px;
-                position: absolute;
-                z-index: 9999;
-                bottom: 150%;
-                left: 50%;
-                transform: translateX(-50%);
-                white-space: nowrap;
-                font-size: 0.85em;
-                box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-                transition: opacity 0.3s, visibility 0.3s;
-                pointer-events: none;
-                min-width: 150px;
-            }
-
-            .tooltip-container .tooltip-text::after {
-                content: "";
-                position: absolute;
-                top: 100%;
-                left: 50%;
-                margin-left: -6px;
-                border-width: 6px;
-                border-style: solid;
-                border-color: #2d2d2d transparent transparent transparent;
-            }
-
-            .tooltip-container:hover .tooltip-text {
-                visibility: visible;
-                opacity: 1;
-            }
-
-            .truncated {
-                display: inline-block;
-                max-width: 100%;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
-                vertical-align: bottom;
-            }
-
-            /* Storage table styles */
-            .storage-table {
-                width: 100%;
-                border-collapse: collapse;
+            /* Graphical storage mapping boxes */
+            .storage-diagram {
+                display: flex;
+                align-items: center;
                 margin: 15px 0;
-                font-size: 0.9em;
-                background: white;
-                border: 1px solid #e0e0e0;
-                border-radius: 4px;
-                overflow: hidden;
+                gap: 10px;
+                flex-wrap: wrap;
             }
 
-            .storage-table th {
-                background: #667eea;
+            .storage-box {
+                background: var(--bg-tertiary);
+                border: 2px solid var(--accent-color);
+                border-radius: 6px;
+                padding: 12px 16px;
+                min-width: 120px;
+                text-align: center;
+                position: relative;
+                box-shadow: 0 2px 4px var(--shadow);
+            }
+
+            .storage-box.lun-box {
+                border-color: #4caf50;
+                background: linear-gradient(135deg, #4caf50 0%, #45a049 100%);
                 color: white;
-                padding: 10px 8px;
-                text-align: left;
+            }
+
+            .storage-box.hba-box {
+                border-color: #2196f3;
+                background: linear-gradient(135deg, #2196f3 0%, #1976d2 100%);
+                color: white;
+            }
+
+            .storage-box.san-port-box {
+                border-color: #ff9800;
+                background: linear-gradient(135deg, #ff9800 0%, #f57c00 100%);
+                color: white;
+            }
+
+            .storage-box.san-lun-box {
+                border-color: #9c27b0;
+                background: linear-gradient(135deg, #9c27b0 0%, #7b1fa2 100%);
+                color: white;
+            }
+
+            .storage-arrow {
+                font-size: 24px;
+                color: var(--accent-color);
+                font-weight: bold;
+            }
+
+            .storage-label {
+                font-size: 11px;
                 font-weight: 600;
-                white-space: nowrap;
+                text-transform: uppercase;
+                margin-bottom: 6px;
+                opacity: 0.9;
             }
 
-            .storage-table td {
-                padding: 8px;
-                border-bottom: 1px solid #e0e0e0;
-                text-align: left;
-                vertical-align: top;
+            .storage-info {
+                font-size: 13px;
+                font-weight: bold;
+                margin: 4px 0;
             }
 
-            .storage-table tr:last-child td {
-                border-bottom: none;
+            .storage-detail {
+                font-size: 10px;
+                opacity: 0.8;
+                margin-top: 4px;
+                word-break: break-all;
             }
 
-            .storage-table .spacer-row {
-                height: 10px;
-                background: #f8f9fa;
+            /* Path diagram styles */
+            .lun-diagram {
+                margin: 20px 0;
             }
 
-            .storage-table .arch-header {
-                background: #f0f0f0;
+            .path-group {
+                margin-bottom: 25px;
+                padding: 15px;
+                background: var(--bg-secondary);
+                border-radius: 8px;
+                border-left: 3px solid var(--accent-color);
+            }
+
+            .path-label {
                 font-weight: 600;
-                padding: 8px;
+                font-size: 14px;
+                margin-bottom: 12px;
+                color: var(--accent-color);
+            }
+
+            .lun-row {
+                display: flex;
+                align-items: center;
+                gap: 15px;
+                flex-wrap: wrap;
+                padding: 15px 0;
+            }
+
+            .lun-box, .hba-box, .san-port-box, .san-lun-box {
+                background: var(--bg-tertiary);
+                border: 2px solid;
+                border-radius: 8px;
+                padding: 14px 18px;
+                min-width: 140px;
+                text-align: center;
+                box-shadow: 0 3px 6px var(--shadow);
+                transition: transform 0.2s;
+            }
+
+            .lun-box:hover, .hba-box:hover, .san-port-box:hover, .san-lun-box:hover {
+                transform: translateY(-2px);
+                box-shadow: 0 4px 8px var(--shadow);
+            }
+
+            .lun-box {
+                border-color: #4caf50;
+                background: linear-gradient(135deg, rgba(76, 175, 80, 0.15) 0%, rgba(69, 160, 73, 0.15) 100%);
+            }
+
+            .lun-box strong {
+                color: #4caf50;
+                font-size: 15px;
+            }
+
+            .hba-box {
+                border-color: #2196f3;
+                background: linear-gradient(135deg, rgba(33, 150, 243, 0.15) 0%, rgba(25, 118, 210, 0.15) 100%);
+            }
+
+            .hba-box strong {
+                color: #2196f3;
+                font-size: 14px;
+            }
+
+            .san-port-box {
+                border-color: #ff9800;
+                background: linear-gradient(135deg, rgba(255, 152, 0, 0.15) 0%, rgba(245, 124, 0, 0.15) 100%);
+            }
+
+            .san-port-box strong {
+                color: #ff9800;
+                font-size: 14px;
+            }
+
+            .san-lun-box {
+                border-color: #9c27b0;
+                background: linear-gradient(135deg, rgba(156, 39, 176, 0.15) 0%, rgba(123, 31, 162, 0.15) 100%);
+            }
+
+            .san-lun-box strong {
+                color: #9c27b0;
+                font-size: 14px;
+            }
+
+            .lun-info-badge {
+                font-size: 11px;
+                color: var(--text-secondary);
+                margin-top: 4px;
+                word-break: break-all;
+            }
+
+            .connection-line {
+                width: 40px;
+                height: 2px;
+                background: var(--accent-color);
+                position: relative;
+                flex-shrink: 0;
+            }
+
+            .connection-line::after {
+                content: '▶';
+                position: absolute;
+                right: -8px;
+                top: -8px;
+                color: var(--accent-color);
+                font-size: 16px;
+            }
+
+            /* Light mode overrides for storage boxes */
+            body.light-mode .lun-box {
+                background: linear-gradient(135deg, rgba(76, 175, 80, 0.25) 0%, rgba(69, 160, 73, 0.25) 100%);
+            }
+
+            body.light-mode .hba-box {
+                background: linear-gradient(135deg, rgba(33, 150, 243, 0.25) 0%, rgba(25, 118, 210, 0.25) 100%);
+            }
+
+            body.light-mode .san-port-box {
+                background: linear-gradient(135deg, rgba(255, 152, 0, 0.25) 0%, rgba(245, 124, 0, 0.25) 100%);
+            }
+
+            body.light-mode .san-lun-box {
+                background: linear-gradient(135deg, rgba(156, 39, 176, 0.25) 0%, rgba(123, 31, 162, 0.25) 100%);
+            }
+
+            /* Search highlighting */
+            .search-highlight {
+                background-color: #ffeb3b;
+                color: #000000;
+                padding: 2px 4px;
+                border-radius: 2px;
+                font-weight: 700;
+            }
+
+            body.light-mode .search-highlight {
+                background-color: #ffd600;
+                color: #000000;
+            }
+
+            .nav-button.search-match {
+                background-color: #ffc107;
+                color: #1a1a2e;
+                animation: pulse-search 1.5s infinite;
+            }
+
+            @keyframes pulse-search {
+                0%, 100% { opacity: 1; }
+                50% { opacity: 0.7; }
+            }
+
+            .storage-header {
+                font-weight: bold;
+                font-size: 1.1em;
+                margin-bottom: 10px;
+                color: var(--accent-color);
+            }
+
+            .storage-path {
+                font-family: 'Courier New', monospace;
+                color: var(--text-secondary);
+                margin: 5px 0;
+            }
+
+            /* Responsive design */
+            @media (max-width: 1200px) {
+                .system-info {
+                    gap: 15px;
+                }
+
+                .info-item {
+                    min-width: 120px;
+                }
+            }
+
+            @media (max-width: 768px) {
+                .nav-pane {
+                    width: 140px;
+                }
+
+                .system-info-bar {
+                    flex-direction: column;
+                    align-items: flex-start;
+                }
             }
 
             @media print {
-                body {
-                    background: white;
-                    padding: 0;
+                .nav-pane {
+                    display: none;
                 }
 
-                .container {
-                    box-shadow: none;
+                .content-pane {
+                    padding: 0;
                 }
 
                 .collapsible-content {
                     display: block !important;
+                    max-height: none !important;
                 }
 
                 .sub-collapsible-content {
                     display: block !important;
+                    max-height: none !important;
                 }
             }
         </style>
@@ -1101,13 +867,58 @@ class HTMLReportGenerator:
 
     def generate_header(self) -> str:
         """Generate HTML header section"""
+        si = self.report.system_info
+
+        # Build explorer version string
+        explorer_info = ""
+        if si.explorer_version:
+            explorer_info = f"ORACLE EXPLORER DATA COLLECTOR (Version {si.explorer_version})"
+            if si.explorer_patch:
+                explorer_info += f" - Patch level: {si.explorer_patch}"
+
+        # Build system info sections
+        system_details = []
+        if si.hostname:
+            system_details.append(f"<strong>Hostname:</strong> {si.hostname}")
+        if si.hostid:
+            system_details.append(f"<strong>Hostid:</strong> {si.hostid}")
+        if si.serial_number:
+            system_details.append(f"<strong>Serial Number:</strong> {si.serial_number}")
+        if si.customer_name:
+            system_details.append(f"<strong>Customer:</strong> {si.customer_name}")
+
+        os_details = []
+        if si.os_version:
+            os_details.append(f"<strong>OS Version:</strong> {si.os_version}")
+        if si.platform:
+            os_details.append(f"<strong>Platform:</strong> {si.platform}")
+        if si.architecture:
+            os_details.append(f"<strong>Application Architecture:</strong> {si.architecture}")
+        if si.kernel_arch:
+            os_details.append(f"<strong>Kernel Architecture:</strong> {si.kernel_arch}")
+
+        runtime_details = []
+        if si.collection_date:
+            runtime_details.append(f"<strong>Collection Date:</strong> {si.collection_date}")
+        if si.domain:
+            runtime_details.append(f"<strong>Domain:</strong> {si.domain}")
+        if si.uptime:
+            runtime_details.append(f"<strong>Uptime:</strong> {si.uptime}")
+        if si.num_cpus > 0:
+            runtime_details.append(f"<strong>CPUs:</strong> {si.num_cpus}")
+
         return f"""
         <header>
             <button class="theme-toggle" onclick="toggleTheme()">Dark Mode</button>
-            <h1>Oracle Solaris Health Check Report</h1>
-            <div class="subtitle">
-                System: {self.report.system_info.hostname} |
-                Generated: {self.report.analysis_date.strftime('%Y-%m-%d %H:%M:%S')}
+            <div class="explorer-banner">
+                {f'<div class="explorer-title">{explorer_info}</div>' if explorer_info else ''}
+                <h1>Oracle Solaris Health Check Report</h1>
+                <div class="system-info-banner">
+                    {f'<div class="info-row">{" | ".join(system_details)}</div>' if system_details else ''}
+                    {f'<div class="info-row">{" | ".join(os_details)}</div>' if os_details else ''}
+                    {f'<div class="info-row">{" | ".join(runtime_details)}</div>' if runtime_details else ''}
+                    <div class="info-row"><strong>Report Generated:</strong> {self.report.analysis_date.strftime('%Y-%m-%d %H:%M:%S')}</div>
+                </div>
             </div>
         </header>
         """
@@ -1292,9 +1103,11 @@ class HTMLReportGenerator:
         summary = f"System {self.report.system_info.hostname} "
         if critical_count > 0:
             summary += f"has <strong>{critical_count} critical issue(s)</strong> requiring immediate attention. "
-        if warning_count > 0:
-            summary += f"Additionally, <strong>{warning_count} warning(s)</strong> should be reviewed. "
-        if critical_count == 0 and warning_count == 0:
+            if warning_count > 0:
+                summary += f"Additionally, <strong>{warning_count} warning(s)</strong> should be reviewed. "
+        elif warning_count > 0:
+            summary += f"has <strong>{warning_count} warning(s)</strong> that should be reviewed. "
+        else:
             summary += "is operating within normal parameters with no critical issues detected. "
 
         summary += f"The system is running {self.report.system_info.os_version} on {self.report.system_info.platform} hardware. "
@@ -1404,19 +1217,31 @@ class HTMLReportGenerator:
                         high_util_fs.append((fs.mount_point, fs.usage.capacity_pct))
 
             if critical_util_fs:
-                fs_list = ", ".join([f"{mp} ({pct}%)" for mp, pct in critical_util_fs])
+                # Create hyperlinks for critical filesystems
+                fs_links = []
+                for mp, pct in critical_util_fs:
+                    fs_id = "fs-" + mp.replace("/", "_").replace(" ", "_")
+                    fs_link = f'<a href="#{fs_id}" onclick="document.querySelector(\'.nav-button[data-module=&quot;filesystem-status&quot;]\').click(); setTimeout(() => document.getElementById(\'{fs_id}\').scrollIntoView({{behavior: \'smooth\'}}), 100);" style="color: #dc3545; text-decoration: none; font-weight: 600;">{mp} ({pct}%)</a>'
+                    fs_links.append(f'<li>{fs_link}</li>')
+                fs_list = "<ul style='margin: 10px 0; padding-left: 20px;'>" + "".join(fs_links) + "</ul>"
                 recommendations.append({
                     'severity': 'critical',
                     'rank': 1,
-                    'text': f"CRITICAL: The following filesystems are at or above 95% capacity and require immediate attention: {fs_list}. Free up disk space immediately by removing old logs, temporary files, or archiving data. Consider expanding storage capacity."
+                    'text': f"CRITICAL: The following filesystems are at or above 95% capacity and require immediate attention:{fs_list}Free up disk space immediately by removing old logs, temporary files, or archiving data. Consider expanding storage capacity."
                 })
 
             if high_util_fs:
-                fs_list = ", ".join([f"{mp} ({pct}%)" for mp, pct in high_util_fs])
+                # Create hyperlinks for warning filesystems
+                fs_links = []
+                for mp, pct in high_util_fs:
+                    fs_id = "fs-" + mp.replace("/", "_").replace(" ", "_")
+                    fs_link = f'<a href="#{fs_id}" onclick="document.querySelector(\'.nav-button[data-module=&quot;filesystem-status&quot;]\').click(); setTimeout(() => document.getElementById(\'{fs_id}\').scrollIntoView({{behavior: \'smooth\'}}), 100);" style="color: #ff6f00; text-decoration: none; font-weight: 600;">{mp} ({pct}%)</a>'
+                    fs_links.append(f'<li>{fs_link}</li>')
+                fs_list = "<ul style='margin: 10px 0; padding-left: 20px;'>" + "".join(fs_links) + "</ul>"
                 recommendations.append({
                     'severity': 'warning',
                     'rank': 2,
-                    'text': f"WARNING: The following filesystems are between 80-94% capacity: {fs_list}. Plan to free up space or expand these filesystems before they reach critical levels. Review disk usage patterns and implement cleanup procedures."
+                    'text': f"WARNING: The following filesystems are between 80-94% capacity:{fs_list}Plan to free up space or expand these filesystems before they reach critical levels. Review disk usage patterns and implement cleanup procedures."
                 })
 
         # Analyze performance metrics
@@ -1602,15 +1427,15 @@ class HTMLReportGenerator:
                     </tr>
                     <tr>
                         <td>Hardware Model</td>
-                        <td>{info.platform or 'N/A'}</td>
+                        <td>{info.hardware_model or info.platform or 'N/A'}</td>
                     </tr>
                     <tr>
                         <td>Total Storage Presented</td>
-                        <td>{total_storage_gb:.2f} GB</td>
+                        <td>{self._format_storage_gb(total_storage_gb)}</td>
                     </tr>
                     <tr>
                         <td>Total Storage Used</td>
-                        <td>{used_storage_gb:.2f} GB</td>
+                        <td>{self._format_storage_gb(used_storage_gb)}</td>
                     </tr>
                     <tr>
                         <td>Percent Free Storage</td>
@@ -1630,13 +1455,68 @@ class HTMLReportGenerator:
         """
 
     def _format_size(self, kb: float) -> str:
-        """Format size in KB to appropriate unit (GB or MB)"""
+        """Format size in KB to appropriate unit (TB, GB or MB)"""
         gb = kb / 1024 / 1024
-        if gb >= 1.0:
+        if gb >= 1024:
+            tb = gb / 1024
+            return f"{tb:.2f} TB"
+        elif gb >= 1.0:
             return f"{gb:.2f} GB"
         else:
             mb = kb / 1024
             return f"{mb:.2f} MB"
+
+    def _format_storage_mb(self, mb: float) -> str:
+        """Format size in MB to appropriate unit (TB, GB or MB)"""
+        if mb >= 1024 * 1024:  # >= 1TB
+            tb = mb / (1024 * 1024)
+            return f"{tb:.2f} TB"
+        elif mb >= 1024:  # >= 1GB
+            gb = mb / 1024
+            return f"{gb:.2f} GB"
+        else:
+            return f"{mb:.2f} MB"
+
+    def _format_storage_gb(self, gb: float) -> str:
+        """Format size in GB to appropriate unit (TB or GB)"""
+        if gb >= 1024:  # >= 1TB
+            tb = gb / 1024
+            return f"{tb:.2f} TB"
+        else:
+            return f"{gb:.2f} GB"
+
+    def _format_date_to_mmddyyyy(self, date_str: str) -> str:
+        """Format date string to MM/DD/YYYY format"""
+        if not date_str:
+            return 'Unknown'
+
+        try:
+            # Try various date formats that might be in collection_date
+            # Common formats: "Wed Jan 15 14:32:05 PST 2020", "2020-01-15", "01/15/2020", etc.
+            from datetime import datetime
+
+            # Try parsing common formats
+            formats = [
+                "%a %b %d %H:%M:%S %Z %Y",  # Wed Jan 15 14:32:05 PST 2020
+                "%a %b %d %H:%M:%S %Y",      # Wed Jan 15 14:32:05 2020
+                "%Y-%m-%d",                   # 2020-01-15
+                "%m/%d/%Y",                   # 01/15/2020
+                "%d-%b-%Y",                   # 15-Jan-2020
+                "%b %d %Y",                   # Jan 15 2020
+            ]
+
+            for fmt in formats:
+                try:
+                    dt = datetime.strptime(date_str.strip(), fmt)
+                    return dt.strftime("%m/%d/%Y")
+                except ValueError:
+                    continue
+
+            # If no format matches, return original
+            return date_str
+
+        except Exception:
+            return date_str
 
     def _truncate_with_tooltip(self, text: str, max_length: int) -> str:
         """Truncate text and add tooltip if needed"""
@@ -1673,7 +1553,7 @@ class HTMLReportGenerator:
     def generate_storage_mapping(self) -> str:
         """Generate Storage Mapping module with multipath visualization"""
         topology = self.report.storage_topology
-        if not topology or not topology.san_luns:
+        if not topology or (not topology.san_luns and not topology.local_disks):
             return """
             <div class="collapsible-section">
                 <div class="collapsible-header" onclick="toggleCollapsible(this)">
@@ -1681,10 +1561,17 @@ class HTMLReportGenerator:
                     <span class="collapsible-toggle">+</span>
                 </div>
                 <div class="collapsible-content">
-                    <p>No SAN LUN mapping data available.</p>
+                    <p>No storage mapping data available.</p>
                 </div>
             </div>
             """
+
+        # Build HBA device path to cfg device mapping
+        hba_to_cfg = {}
+        if topology.hba_ports:
+            for hba_port in topology.hba_ports:
+                if hba_port.cfg_device:
+                    hba_to_cfg[hba_port.device_path] = hba_port.cfg_device
 
         html = """
         <div class="collapsible-section">
@@ -1768,7 +1655,7 @@ class HTMLReportGenerator:
                 # For now, we'll use the LUN hex as a placeholder
                 ssd_instance = f"(ssd{lun.lun_decimal})"
 
-            size_str = f"{lun.size_mb:.1f} MB" if lun.size_mb > 0 else "Unknown"
+            size_str = self._format_storage_mb(lun.size_mb) if lun.size_mb > 0 else "Unknown"
             vendor_product = f"{lun.vendor} {lun.product}" if lun.vendor else "Unknown"
             lun_id = f"LUN {lun.lun_decimal} (0x{lun.lun_hex})"
 
@@ -1781,11 +1668,18 @@ class HTMLReportGenerator:
                 if os_dev in lun_to_filesystems:
                     filesystems_for_lun.update(lun_to_filesystems[os_dev])
 
-            # Format filesystem info for display
+            # Format filesystem info for display with hyperlinks
             fs_info = ""
             if filesystems_for_lun:
-                fs_list = ", ".join(sorted(filesystems_for_lun))
-                fs_info = f" - FS: {fs_list}"
+                # Create clickable links for each filesystem
+                fs_links = []
+                for fs_mount in sorted(filesystems_for_lun):
+                    # Generate filesystem ID (same format used in generate_filesystem_status)
+                    fs_id = "fs-" + fs_mount.replace("/", "_").replace(" ", "_")
+                    # Create link that switches to filesystem module and scrolls to the item
+                    fs_link = f'<a href="#{fs_id}" onclick="event.stopPropagation(); document.querySelector(\'.nav-button[data-module=&quot;filesystem-status&quot;]\').click(); setTimeout(() => document.getElementById(\'{fs_id}\').scrollIntoView({{behavior: \'smooth\'}}), 100);" style="color: #667eea; text-decoration: none; font-weight: 600;">{fs_mount}</a>'
+                    fs_links.append(fs_link)
+                fs_info = f" - FS: {', '.join(fs_links)}"
 
             html += f"""
             <div class="sub-collapsible {lun_class}">
@@ -1807,6 +1701,9 @@ class HTMLReportGenerator:
                     # Extract HBA identifier from device path - show full path
                     hba_label = path.hba_device_path
 
+                    # Look up cfg device for this HBA path
+                    cfg_device = hba_to_cfg.get(path.hba_device_path, "")
+
                     # Determine box class for gatekeepers only (not for suboptimal/failed)
                     box_class = "gatekeeper" if lun.is_gatekeeper else ""
 
@@ -1822,6 +1719,7 @@ class HTMLReportGenerator:
                             <div class="connection-line"></div>
                             <div class="hba-box">
                                 <div><strong>HBA</strong></div>
+                                {'<div class="lun-info-badge" style="font-size: 0.75em;">' + cfg_device + '</div>' if cfg_device else ''}
                                 <div class="lun-info-badge" style="font-size: 0.65em;">{hba_label}</div>
                             </div>
                             <div class="connection-line"></div>
@@ -1832,6 +1730,7 @@ class HTMLReportGenerator:
                             <div class="connection-line"></div>
                             <div class="san-lun-box">
                                 <div><strong>Storage LUN</strong></div>
+                                {'<div class="lun-info-badge" style="font-size: 0.8em;">' + lun.ssd_instance + '</div>' if lun.ssd_instance else ''}
                                 <div class="lun-info-badge" style="font-size: 0.75em;">{lun.node_wwn.upper()}</div>
                                 <div class="lun-info-badge">LUN 0x{lun.lun_hex}</div>
                             </div>
@@ -1853,6 +1752,68 @@ class HTMLReportGenerator:
             </div>
             """
 
+        # Display local disks if any
+        if topology.local_disks:
+            html += """
+                <h3 style="margin-top: 40px; margin-bottom: 20px; padding-top: 20px; border-top: 2px solid var(--border-color);">Local Disks</h3>
+                <p style="margin-bottom: 20px; line-height: 1.6;">
+                    Local disks are directly attached storage (non-SAN). These typically have 1-2 paths and may be protected by
+                    hardware RAID controllers, Solaris Volume Manager (SVM), or ZFS.
+                </p>
+            """
+
+            for disk in topology.local_disks:
+                size_str = self._format_storage_gb(disk.size_gb)
+                raid_badge = ""
+                if disk.is_hardware_raid:
+                    raid_badge = f'<span class="issue-badge info" style="margin-left: 10px;">{disk.raid_type}</span>'
+
+                html += f"""
+                <div class="sub-collapsible">
+                    <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                        <span><strong>{disk.device_name}</strong> - {disk.vendor} {disk.product} {disk.model} - {size_str}{raid_badge}</span>
+                        <span class="collapsible-toggle">+</span>
+                    </div>
+                    <div class="sub-collapsible-content">
+                        <table class="data-table" style="margin-bottom: 15px;">
+                            <tr><th>Attribute</th><th>Value</th></tr>
+                            <tr><td>Device Name</td><td>{disk.device_name}</td></tr>
+                            <tr><td>Vendor</td><td>{disk.vendor}</td></tr>
+                            <tr><td>Product</td><td>{disk.product}</td></tr>
+                            <tr><td>Model</td><td>{disk.model}</td></tr>
+                            <tr><td>Size</td><td>{size_str}</td></tr>
+                            <tr><td>Cylinders</td><td>{disk.cylinders:,}</td></tr>
+                            <tr><td>Heads</td><td>{disk.heads}</td></tr>
+                            <tr><td>Sectors</td><td>{disk.sectors}</td></tr>
+                            <tr><td>RAID Protection</td><td>{disk.raid_type}</td></tr>
+                            <tr><td>Number of Paths</td><td>{len(disk.paths)}</td></tr>
+                        </table>
+
+                        <div class="lun-diagram">
+                            <div class="path-group">
+                                <div class="path-label">Device Path</div>
+                                <div class="lun-row">
+                                    <div class="storage-box lun-box">
+                                        <div class="storage-label">Local Disk</div>
+                                        <div class="storage-info">{disk.device_name}</div>
+                                        <div class="storage-detail">{size_str}</div>
+                                    </div>
+                                    <div class="storage-arrow">→</div>
+                                    <div class="storage-box" style="border-color: #607d8b; background: linear-gradient(135deg, rgba(96, 125, 139, 0.15) 0%, rgba(84, 110, 122, 0.15) 100%);">
+                                        <div class="storage-label">Controller</div>
+                                        <div class="storage-info">{disk.vendor}</div>
+                                        <div class="storage-detail">{disk.product}</div>
+                                    </div>
+                                </div>
+                                <div style="font-size: 0.75em; color: var(--text-secondary); margin-top: 10px;">
+                                    <strong>Physical Path:</strong> {disk.device_path}
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                """
+
         html += """
             </div>
         </div>
@@ -1860,7 +1821,7 @@ class HTMLReportGenerator:
         return html
 
     def generate_filesystem_status(self) -> str:
-        """Generate Filesystem Status module with hierarchical table format"""
+        """Generate Filesystem Status module with clean tabular format"""
         topology = self.report.storage_topology
         if not topology:
             return """
@@ -1882,51 +1843,41 @@ class HTMLReportGenerator:
                 <span class="collapsible-toggle">+</span>
             </div>
             <div class="collapsible-content">
+                <h4 style="margin-top: 0; margin-bottom: 15px;">Filesystem Overview</h4>
+                <table class="data-table" style="margin-bottom: 30px;">
+                    <tr>
+                        <th>Mount Point</th>
+                        <th>Device File Path</th>
+                        <th>Filesystem Type</th>
+                        <th>Total Size</th>
+                        <th>Used</th>
+                        <th>Free</th>
+                        <th>% Utilization</th>
+                    </tr>
         """
 
-        # Generate hierarchical table for each filesystem
+        # Generate main filesystem table
         if topology.filesystems:
             filesystems_sorted = sorted(topology.filesystems,
                                       key=lambda fs: fs.mount_point)
 
             for fs in filesystems_sorted:
-                # Determine utilization class for color coding
-                utilization_class = ""
-                percent_used = 0
-                if fs.usage:
-                    percent_used = fs.usage.capacity_pct
-                    utilization_class = self._get_utilization_class(percent_used)
-
                 # Create a valid HTML ID from the mount point
                 fs_id = "fs-" + fs.mount_point.replace('/', '-').replace('_', '-').strip('-')
                 if not fs_id or fs_id == "fs-":
                     fs_id = "fs-root"
 
-                html += f"""
-                <div class="sub-collapsible {utilization_class}" id="{fs_id}">
-                    <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
-                        <span><strong>{fs.mount_point}</strong> - {percent_used}% used</span>
-                        <span class="collapsible-toggle">+</span>
-                    </div>
-                    <div class="sub-collapsible-content">
-                        <table class="storage-table">
-                            <tr>
-                                <th>Mount Point</th>
-                                <th>Device File</th>
-                                <th>FS Type</th>
-                                <th>Total Size</th>
-                                <th>Used</th>
-                                <th>Free</th>
-                                <th>% Used</th>
-                            </tr>
-                            <tr>
-                """
+                # Determine row class for color coding
+                row_class = ""
+                percent_used = 0
+                if fs.usage:
+                    percent_used = fs.usage.capacity_pct
+                    if percent_used >= 95:
+                        row_class = "class='fs-utilization-critical'"
+                    elif percent_used >= 80:
+                        row_class = "class='fs-utilization-warning'"
 
-                # Filesystem data row
-                mount_point = self._truncate_with_tooltip(fs.mount_point, 20)
-                device = self._truncate_with_tooltip(fs.device, 25)
-                fs_type = fs.fs_type
-
+                # Format sizes
                 if fs.usage:
                     total_size = self._format_size(fs.usage.size_kb)
                     used_size = self._format_size(fs.usage.used_kb)
@@ -1939,68 +1890,95 @@ class HTMLReportGenerator:
                     percent = "N/A"
 
                 html += f"""
-                                <td>{mount_point}</td>
-                                <td>{device}</td>
-                                <td>{fs_type}</td>
-                                <td>{total_size}</td>
-                                <td>{used_size}</td>
-                                <td>{free_size}</td>
-                                <td>{percent}</td>
-                            </tr>
-                            <tr class="spacer-row"><td colspan="7"></td></tr>
+                    <tr {row_class} id="{fs_id}">
+                        <td>{fs.mount_point}</td>
+                        <td style="font-size: 0.85em;">{fs.device}</td>
+                        <td>{fs.fs_type}</td>
+                        <td>{total_size}</td>
+                        <td>{used_size}</td>
+                        <td>{free_size}</td>
+                        <td>{percent}</td>
+                    </tr>
                 """
 
-                # Storage architecture rows
-                if fs.svm_device:
-                    # SVM architecture - hierarchical format
+            html += """
+                </table>
+            """
+
+            # Separate sections for different volume types
+            svm_filesystems = [fs for fs in topology.filesystems if fs.svm_device]
+            vxvm_filesystems = [fs for fs in topology.filesystems if fs.vxvm_volume]
+            direct_filesystems = [fs for fs in topology.filesystems if not fs.svm_device and not fs.vxvm_volume]
+
+            # SVM Volumes Section
+            if svm_filesystems:
+                html += """
+                <h4 style="margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">Solaris Volume Manager (SVM) Volumes</h4>
+                """
+                for fs in svm_filesystems:
                     svm = fs.svm_device
                     html += f"""
-                            <tr>
-                                <td colspan="7" class="arch-header">Storage Architecture: SVM ({svm.type.upper()})</td>
-                            </tr>
+                <div class="sub-collapsible" style="margin-bottom: 15px;">
+                    <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                        <span><strong>{fs.mount_point}</strong> - {svm.name} ({svm.type.upper()})</span>
+                        <span class="collapsible-toggle">+</span>
+                    </div>
+                    <div class="sub-collapsible-content">
+                        <table class="data-table">
                             <tr>
                                 <th>Top Level Device</th>
                                 <th>Sub Mirror</th>
-                                <th colspan="2">Size</th>
-                                <th colspan="3">Underlying Disk</th>
+                                <th>Size</th>
+                                <th>Underlying Disk</th>
                             </tr>
                             <tr>
                                 <td>{svm.name}</td>
                                 <td></td>
-                                <td colspan="2"></td>
-                                <td colspan="3"></td>
+                                <td></td>
+                                <td></td>
                             </tr>
                     """
-                    # Add separate row for each submirror
+                    # Add rows for each submirror
                     for sm in svm.submirrors:
                         for sl in sm.slices:
                             html += f"""
                             <tr>
                                 <td></td>
                                 <td>{sm.name}</td>
-                                <td colspan="2">{sm.size or 'N/A'}</td>
-                                <td colspan="3">{sl.physical_disk}</td>
+                                <td>{sm.size or 'N/A'}</td>
+                                <td>{sl.physical_disk}</td>
                             </tr>
                     """
                     html += """
+                        </table>
+                    </div>
+                </div>
                     """
 
-                elif fs.vxvm_volume:
-                    # VxVM architecture - hierarchical format
+            # VxVM Volumes Section
+            if vxvm_filesystems:
+                html += """
+                <h4 style="margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">Veritas Volume Manager (VxVM) Volumes</h4>
+                """
+                for fs in vxvm_filesystems:
                     vol = fs.vxvm_volume
                     dg = fs.vxvm_disk_group
                     vol_type = vol.type.upper() if vol.type else "UNKNOWN"
 
                     html += f"""
-                            <tr>
-                                <td colspan="7" class="arch-header">Storage Architecture: VxVM ({vol_type})</td>
-                            </tr>
+                <div class="sub-collapsible" style="margin-bottom: 15px;">
+                    <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                        <span><strong>{fs.mount_point}</strong> - {vol.name} ({vol_type})</span>
+                        <span class="collapsible-toggle">+</span>
+                    </div>
+                    <div class="sub-collapsible-content">
+                        <table class="data-table">
                             <tr>
                                 <th>Volume</th>
                                 <th>Plex</th>
                                 <th>Subdisk</th>
                                 <th>Size</th>
-                                <th colspan="2">VxVM Physical Disk</th>
+                                <th>VxVM Physical Disk</th>
                                 <th>Solaris Disk</th>
                             </tr>
                             <tr>
@@ -2008,11 +1986,10 @@ class HTMLReportGenerator:
                                 <td></td>
                                 <td></td>
                                 <td></td>
-                                <td colspan="2"></td>
+                                <td></td>
                                 <td></td>
                             </tr>
                     """
-
                     # For each plex, show subdisks
                     if vol.plexes and dg:
                         for plex_name in vol.plexes:
@@ -2022,12 +1999,11 @@ class HTMLReportGenerator:
                                 <td>{plex_name}</td>
                                 <td></td>
                                 <td></td>
-                                <td colspan="2"></td>
+                                <td></td>
                                 <td></td>
                             </tr>
                     """
                             # Show subdisks for this plex
-                            # Map disks from disk group
                             for disk in dg.disks:
                                 solaris_disk = self._extract_solaris_disk(disk.dm_name, dg)
                                 html += f"""
@@ -2036,7 +2012,7 @@ class HTMLReportGenerator:
                                 <td></td>
                                 <td>{disk.dm_name}</td>
                                 <td>{disk.size if disk.size else 'N/A'}</td>
-                                <td colspan="2">{disk.da_name}</td>
+                                <td>{disk.da_name}</td>
                                 <td>{solaris_disk}</td>
                             </tr>
                     """
@@ -2051,43 +2027,42 @@ class HTMLReportGenerator:
                                 <td>N/A</td>
                                 <td>{disk.dm_name}</td>
                                 <td>{disk.size if disk.size else 'N/A'}</td>
-                                <td colspan="2">{disk.da_name}</td>
+                                <td>{disk.da_name}</td>
                                 <td>{solaris_disk}</td>
                             </tr>
                     """
-
-                else:
-                    # Direct/UFS architecture
                     html += """
-                            <tr>
-                                <td colspan="7" class="arch-header">Storage Architecture: Direct/UFS</td>
-                            </tr>
-                            <tr>
-                                <th>Device</th>
-                                <th colspan="6">Physical Disks</th>
-                            </tr>
-                            <tr>
-                                <td>
-                    """
-                    html += self._truncate_with_tooltip(fs.device, 25)
-                    html += """
-                                </td>
-                                <td colspan="6">
-                    """
-                    if fs.physical_disks:
-                        html += self._truncate_with_tooltip(", ".join(fs.physical_disks), 80)
-                    else:
-                        html += "Direct device"
-                    html += """
-                                </td>
-                            </tr>
-                    """
-
-                html += """
                         </table>
                     </div>
                 </div>
+                    """
+
+            # Direct/UFS Filesystems Section
+            if direct_filesystems:
+                html += """
+                <h4 style="margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">Direct/UFS Filesystems</h4>
                 """
+                for fs in direct_filesystems:
+                    html += f"""
+                <div class="sub-collapsible" style="margin-bottom: 15px;">
+                    <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                        <span><strong>{fs.mount_point}</strong> - Direct/UFS</span>
+                        <span class="collapsible-toggle">+</span>
+                    </div>
+                    <div class="sub-collapsible-content">
+                        <table class="data-table">
+                            <tr>
+                                <th>Device</th>
+                                <th>Physical Disks</th>
+                            </tr>
+                            <tr>
+                                <td>{fs.device}</td>
+                                <td>{"".join(fs.physical_disks) if fs.physical_disks else "Direct device"}</td>
+                            </tr>
+                        </table>
+                    </div>
+                </div>
+                    """
 
         html += """
             </div>
@@ -2166,7 +2141,7 @@ class HTMLReportGenerator:
                     if iface.type == "aggregation" and iface.slave_interfaces:
                         slaves_html = ", ".join([f"<strong>{slave}</strong>" for slave in iface.slave_interfaces])
                         html += f"""
-                                <tr style="background: #e8f4f8;">
+                                <tr>
                                     <td colspan="7" style="padding-left: 20px;">
                                         <strong>Slave Interfaces:</strong> {slaves_html}
                                         {f' (Aggregation Key: {iface.aggregation_key})' if iface.aggregation_key else ''}
@@ -2180,7 +2155,7 @@ class HTMLReportGenerator:
                             v_status_color = "#28a745" if virtual_iface.status == "up" else "#dc3545"
                             v_zone_info = virtual_iface.zone if virtual_iface.zone else "N/A"
                             html += f"""
-                                <tr style="background: #f8f9fa;">
+                                <tr>
                                     <td style="padding-left: 30px;">↳ {virtual_iface.name}</td>
                                     <td>{virtual_iface.type}</td>
                                     <td style="color: {v_status_color}; font-weight: 600;">{virtual_iface.status or 'unknown'}</td>
@@ -2284,7 +2259,9 @@ class HTMLReportGenerator:
                 used_gb = zone_path_usage.used_kb / (1024 * 1024)
                 avail_gb = zone_path_usage.avail_kb / (1024 * 1024)
                 pct_free = 100 - zone_path_usage.capacity_pct
-                zone_path_display = f'<a href="#{zone_path_fs_id}" style="color: #667eea; text-decoration: none;">{zone.path}</a> (Used: {used_gb:.2f} GB, Free: {avail_gb:.2f} GB, {pct_free}% free)'
+                used_str = self._format_storage_gb(used_gb)
+                avail_str = self._format_storage_gb(avail_gb)
+                zone_path_display = f'<a href="#{zone_path_fs_id}" style="color: #667eea; text-decoration: none;">{zone.path}</a> (Used: {used_str}, Free: {avail_str}, {pct_free}% free)'
             else:
                 zone_path_display = f'<a href="#{zone_path_fs_id}" style="color: #667eea; text-decoration: none;">{zone.path}</a>'
 
@@ -2361,7 +2338,9 @@ class HTMLReportGenerator:
                         used_gb = usage.used_kb / (1024 * 1024)
                         avail_gb = usage.avail_kb / (1024 * 1024)
                         pct_free = 100 - usage.capacity_pct
-                        html += f'<tr><td>{mount_point_link}</td><td>{fs.special}</td><td>{fs.type}</td><td>{used_gb:.2f} GB</td><td>{avail_gb:.2f} GB</td><td>{pct_free}%</td></tr>'
+                        used_str = self._format_storage_gb(used_gb)
+                        avail_str = self._format_storage_gb(avail_gb)
+                        html += f'<tr><td>{mount_point_link}</td><td>{fs.special}</td><td>{fs.type}</td><td>{used_str}</td><td>{avail_str}</td><td>{pct_free}%</td></tr>'
                     else:
                         html += f'<tr><td>{mount_point_link}</td><td>{fs.special}</td><td>{fs.type}</td><td>-</td><td>-</td><td>-</td></tr>'
                 html += '</table>'
@@ -2378,13 +2357,9 @@ class HTMLReportGenerator:
         return html
 
     def generate_veritas(self) -> str:
-        """Generate Veritas parent module with VxVM and VCS sub-modules"""
+        """Generate Veritas parent module with VxVM sub-module"""
         # Check if we have any Veritas data
         has_vxvm = self.report.storage_topology and self.report.storage_topology.vxvm_disk_groups
-        has_vcs = self.report.vcs_resource_groups
-
-        if not has_vxvm and not has_vcs:
-            return ""
 
         html = """
         <div class="collapsible-section">
@@ -2393,17 +2368,24 @@ class HTMLReportGenerator:
                 <span class="collapsible-toggle">+</span>
             </div>
             <div class="collapsible-content">
-                <p style="margin-bottom: 20px; line-height: 1.6;">
-                    Comprehensive view of Veritas Volume Manager (VxVM) and Veritas Cluster Server (VCS) configuration,
-                    including disk groups, volumes, plexes, subdisks, and cluster resources with their dependencies.
-                </p>
         """
 
-        # Add VxVM sub-module
-        html += self.generate_vxvm()
-
-        # Add VCS sub-module
-        html += self.generate_vcs()
+        if not has_vxvm:
+            html += """
+                <p style="margin-bottom: 20px; line-height: 1.6; color: var(--text-secondary);">
+                    No Veritas Volume Manager (VxVM) configuration found on this system.
+                    This product may not be installed or configured.
+                </p>
+            """
+        else:
+            html += """
+                <p style="margin-bottom: 20px; line-height: 1.6;">
+                    Comprehensive view of Veritas Volume Manager (VxVM) configuration,
+                    including disk groups, volumes, plexes, and subdisks with their hierarchical relationships.
+                </p>
+            """
+            # Add VxVM sub-module
+            html += self.generate_vxvm()
 
         html += """
             </div>
@@ -2524,11 +2506,12 @@ class HTMLReportGenerator:
 
                     # Volume size in GB
                     vol_size_gb = vol.length / (1024 * 1024 * 2) if vol.length > 0 else 0  # 512-byte blocks to GB
+                    vol_size_str = self._format_storage_gb(vol_size_gb)
 
                     html += f"""
                     <div class="sub-collapsible {vol_health_class}" style="margin-left: 20px; margin-bottom: 10px;">
                         <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
-                            <span><strong>Volume: {vol.name}</strong> - {vol_size_gb:.2f} GB - {vol.kstate}/{vol.state}</span>
+                            <span><strong>Volume: {vol.name}</strong> - {vol_size_str} - {vol.kstate}/{vol.state}</span>
                             <span class="collapsible-toggle">+</span>
                         </div>
                         <div class="sub-collapsible-content">
@@ -2538,19 +2521,20 @@ class HTMLReportGenerator:
                                 <tr><td>Kernel State</td><td>{vol.kstate}</td></tr>
                                 <tr><td>State</td><td>{vol.state}</td></tr>
                                 <tr><td>Length (blocks)</td><td>{vol.length:,}</td></tr>
-                                <tr><td>Size</td><td>{vol_size_gb:.2f} GB</td></tr>
+                                <tr><td>Size</td><td>{vol_size_str}</td></tr>
                                 <tr><td>Read Policy</td><td>{vol.readpol or 'N/A'}</td></tr>
                                 <tr><td>Use Type</td><td>{vol.utype or 'N/A'}</td></tr>
                                 <tr><td>Plexes</td><td>{len(vol.plexes)}</td></tr>
                             </table>
 
                             <div style="margin-top: 20px; padding: 15px; background: var(--card-bg); border-left: 3px solid var(--primary-color); border-radius: 4px;">
-                                <h6 style="margin: 0 0 15px 0; color: var(--primary-color);">Volume → Plex → Subdisk Hierarchy</h6>
+                                <h6 style="margin: 0 0 15px 0; color: var(--primary-color);">{vol.name} → Plex → Subdisk Hierarchy</h6>
                     """
 
                     # Plexes
                     for plex in sorted(vol.plexes, key=lambda x: x.name):
                         plex_size_gb = plex.length / (1024 * 1024 * 2) if plex.length > 0 else 0
+                        plex_size_str = self._format_storage_gb(plex_size_gb)
                         plex_state_color = "#28a745" if plex.kstate == "ENABLED" and plex.state == "ACTIVE" else "#ffc107" if plex.kstate == "ENABLED" else "#dc3545"
 
                         html += f"""
@@ -2558,7 +2542,7 @@ class HTMLReportGenerator:
                             <div style="font-weight: 600; margin-bottom: 8px;">
                                 <span style="color: var(--primary-color);">└─</span> Plex: {plex.name}
                                 <span style="color: {plex_state_color}; font-size: 0.9em;">({plex.kstate}/{plex.state})</span>
-                                <span style="color: var(--text-secondary); font-size: 0.9em;"> - {plex_size_gb:.2f} GB, {plex.layout}, {plex.mode}</span>
+                                <span style="color: var(--text-secondary); font-size: 0.9em;"> - {plex_size_str}, {plex.layout}, {plex.mode}</span>
                             </div>
                         """
 
@@ -2566,6 +2550,7 @@ class HTMLReportGenerator:
                         if plex.subdisks:
                             for sd in sorted(plex.subdisks, key=lambda x: x.name):
                                 sd_size_gb = sd.length / (1024 * 1024 * 2) if sd.length > 0 else 0
+                                sd_size_str = self._format_storage_gb(sd_size_gb)
                                 sd_state_color = "#28a745" if sd.state == "ENA" else "#dc3545"
 
                                 html += f"""
@@ -2573,7 +2558,7 @@ class HTMLReportGenerator:
                                     <span style="color: var(--primary-color);">└─</span> Subdisk: {sd.name}
                                     <span style="color: {sd_state_color}; font-weight: 600;">({sd.state})</span><br>
                                     <span style="margin-left: 20px; color: var(--text-secondary);">
-                                        Disk: {sd.disk} ({sd.device or 'N/A'}), Offset: {sd.disk_offset:,}, Length: {sd_size_gb:.2f} GB
+                                        Disk: {sd.disk} ({sd.device or 'N/A'}), Offset: {sd.disk_offset:,}, Length: {sd_size_str}
                                     </span>
                                 </div>
                                 """
@@ -2780,7 +2765,7 @@ class HTMLReportGenerator:
                         <span class="collapsible-toggle">+</span>
                     </div>
                     <div class="sub-collapsible-content">
-                        <pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto;">{perf.vmstat_summary}</pre>
+                        <pre style="background: #f5f5f5; color: #1a1a1a; padding: 10px; border-radius: 4px; overflow-x: auto;">{perf.vmstat_summary}</pre>
                     </div>
                 </div>
 
@@ -2790,7 +2775,7 @@ class HTMLReportGenerator:
                         <span class="collapsible-toggle">+</span>
                     </div>
                     <div class="sub-collapsible-content">
-                        <pre style="background: #f5f5f5; padding: 10px; border-radius: 4px; overflow-x: auto;">{perf.iostat_summary[:500] if perf.iostat_summary else 'N/A'}</pre>
+                        <pre style="background: #f5f5f5; color: #1a1a1a; padding: 10px; border-radius: 4px; overflow-x: auto;">{perf.iostat_summary[:500] if perf.iostat_summary else 'N/A'}</pre>
                     </div>
                 </div>
             </div>
@@ -3086,8 +3071,104 @@ class HTMLReportGenerator:
         </footer>
         """
 
+    def generate_system_info_bar(self) -> str:
+        """Generate top system information bar"""
+        si = self.report.system_info
+
+        return f"""
+        <div class="system-info-bar">
+            <div class="system-info">
+                <div class="info-item">
+                    <span class="info-label">Hostname</span>
+                    <span class="info-value">{si.hostname or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">OS Version</span>
+                    <span class="info-value">{si.os_version or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Platform</span>
+                    <span class="info-value">{si.platform or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Architecture</span>
+                    <span class="info-value">{si.architecture or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Kernel Arch</span>
+                    <span class="info-value">{si.kernel_arch or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Hardware Model</span>
+                    <span class="info-value">{si.hardware_model or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Serial Number</span>
+                    <span class="info-value">{si.serial_number or 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">CPUs</span>
+                    <span class="info-value">{si.num_cpus if si.num_cpus > 0 else 'Unknown'}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Collection Date</span>
+                    <span class="info-value">{self._format_date_to_mmddyyyy(si.collection_date)}</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Explorer Version</span>
+                    <span class="info-value">{si.explorer_version or 'Unknown'}</span>
+                </div>
+                <div class="info-item" style="flex-grow: 1; min-width: 400px;">
+                    <span class="info-label">Search Report</span>
+                    <div style="display: flex; gap: 5px;">
+                        <input type="text" id="search-input" placeholder="Search entire report..." style="flex: 1; min-width: 320px; padding: 6px 10px; border: 1px solid var(--border-color); border-radius: 4px; background: var(--bg-tertiary); color: var(--text-primary); font-size: 13px;" />
+                        <button onclick="performSearch()" style="padding: 6px 16px; background: var(--accent-color); color: white; border: none; border-radius: 4px; cursor: pointer; font-size: 13px; font-weight: 600;">Search</button>
+                    </div>
+                </div>
+            </div>
+            <div class="control-buttons">
+                <button class="theme-toggle" onclick="toggleTheme()">Toggle Theme</button>
+            </div>
+        </div>
+        """
+
     def generate(self) -> str:
         """Generate complete HTML report"""
+        # Define modules for navigation
+        modules = [
+            {"id": "executive-summary", "name": "Executive Summary", "method": self.generate_executive_summary},
+            {"id": "recommendations", "name": "Recommendations", "method": self.generate_recommendations},
+            {"id": "system-info", "name": "System Information", "method": self.generate_system_information},
+            {"id": "storage-mapping", "name": "Storage Mapping", "method": self.generate_storage_mapping},
+            {"id": "filesystem-status", "name": "Filesystem Status", "method": self.generate_filesystem_status},
+            {"id": "network-config", "name": "Network Configuration", "method": self.generate_network_configuration},
+            {"id": "zones", "name": "Zones", "method": self.generate_zones},
+            {"id": "veritas", "name": "Veritas (VxVM/VCS)", "method": self.generate_veritas},
+            {"id": "performance", "name": "Performance Metrics", "method": self.generate_performance_metrics},
+            {"id": "security", "name": "Security Analysis", "method": self.generate_security_analysis},
+            {"id": "log-analysis", "name": "Log Analysis", "method": self.generate_log_analysis},
+            {"id": "software", "name": "Software Configuration", "method": self.generate_software_configuration},
+        ]
+
+        # Generate navigation buttons
+        nav_buttons = []
+        for module in modules:
+            nav_buttons.append(f'''
+            <button class="nav-button" data-module="{module['id']}" title="{module['name']}">
+                {module['name']}
+            </button>''')
+        nav_buttons_html = "\n".join(nav_buttons)
+
+        # Generate module content sections
+        module_content_sections = []
+        for module in modules:
+            content = module['method']()
+            module_content_sections.append(f'''
+            <div class="module-content" id="module-{module['id']}" style="display:none;">
+                {content}
+            </div>''')
+        module_content_html = "\n".join(module_content_sections)
+
         html = f"""
 <!DOCTYPE html>
 <html lang="en">
@@ -3131,51 +3212,145 @@ class HTMLReportGenerator:
 
             // Update button text
             if (body.classList.contains('light-mode')) {{
-                button.textContent = 'Light Mode';
+                button.textContent = 'Light Theme';
                 localStorage.setItem('theme', 'light');
             }} else {{
-                button.textContent = 'Dark Mode';
+                button.textContent = 'Dark Theme';
                 localStorage.setItem('theme', 'dark');
             }}
         }}
 
-        // Handle hash navigation to filesystems
-        function expandFilesystemFromHash() {{
-            const hash = window.location.hash;
-            if (hash && hash.startsWith('#fs-')) {{
-                // Find the filesystem element
-                const targetElement = document.querySelector(hash);
-                if (targetElement) {{
-                    // Expand the Filesystem Status module
-                    const fsModule = document.getElementById('filesystem-status');
-                    if (fsModule) {{
-                        const fsModuleContent = fsModule.querySelector('.collapsible-content');
-                        const fsModuleToggle = fsModule.querySelector('.collapsible-toggle');
-                        if (fsModuleContent && !fsModuleContent.classList.contains('active')) {{
-                            fsModuleContent.classList.add('active');
-                            if (fsModuleToggle) {{
-                                fsModuleToggle.textContent = '−';
+        function performSearch() {{
+            const searchInput = document.getElementById('search-input');
+            const searchTerm = searchInput.value.trim().toLowerCase();
+
+            // Clear previous search highlights
+            document.querySelectorAll('.search-highlight').forEach(el => {{
+                const parent = el.parentNode;
+                parent.replaceChild(document.createTextNode(el.textContent), el);
+                parent.normalize();
+            }});
+
+            document.querySelectorAll('.nav-button').forEach(btn => {{
+                btn.classList.remove('search-match');
+            }});
+
+            if (!searchTerm) {{
+                alert('Please enter a search term');
+                return;
+            }}
+
+            // Search in all module content
+            let foundModules = new Set();
+            let totalMatches = 0;
+
+            document.querySelectorAll('.module-content').forEach(moduleDiv => {{
+                const moduleId = moduleDiv.id.replace('module-', '');
+                const textContent = moduleDiv.innerText.toLowerCase();
+
+                if (textContent.includes(searchTerm)) {{
+                    foundModules.add(moduleId);
+
+                    // Highlight matches in this module
+                    const walker = document.createTreeWalker(
+                        moduleDiv,
+                        NodeFilter.SHOW_TEXT,
+                        null,
+                        false
+                    );
+
+                    const nodesToHighlight = [];
+                    let node;
+
+                    while (node = walker.nextNode()) {{
+                        if (node.parentNode.tagName !== 'SCRIPT' &&
+                            node.parentNode.tagName !== 'STYLE' &&
+                            !node.parentNode.classList.contains('search-highlight')) {{
+                            const text = node.textContent;
+                            const lowerText = text.toLowerCase();
+                            if (lowerText.includes(searchTerm)) {{
+                                nodesToHighlight.push(node);
                             }}
                         }}
                     }}
 
-                    // Expand the specific filesystem entry
-                    const fsContent = targetElement.querySelector('.sub-collapsible-content');
-                    const fsToggle = targetElement.querySelector('.collapsible-toggle');
-                    if (fsContent && !fsContent.classList.contains('active')) {{
-                        fsContent.classList.add('active');
-                        if (fsToggle) {{
-                            fsToggle.textContent = '−';
-                        }}
-                    }}
+                    // Highlight the nodes
+                    nodesToHighlight.forEach(textNode => {{
+                        const text = textNode.textContent;
+                        const lowerText = text.toLowerCase();
+                        let index = lowerText.indexOf(searchTerm);
 
-                    // Scroll to the element after a short delay to allow expansion
-                    setTimeout(() => {{
-                        targetElement.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
-                    }}, 100);
+                        if (index !== -1) {{
+                            const span = document.createElement('span');
+                            const beforeText = text.substring(0, index);
+                            const matchText = text.substring(index, index + searchTerm.length);
+                            const afterText = text.substring(index + searchTerm.length);
+
+                            const parent = textNode.parentNode;
+                            const fragment = document.createDocumentFragment();
+
+                            if (beforeText) {{
+                                fragment.appendChild(document.createTextNode(beforeText));
+                            }}
+
+                            const highlight = document.createElement('span');
+                            highlight.className = 'search-highlight';
+                            highlight.textContent = matchText;
+                            fragment.appendChild(highlight);
+
+                            if (afterText) {{
+                                fragment.appendChild(document.createTextNode(afterText));
+                            }}
+
+                            parent.replaceChild(fragment, textNode);
+                            totalMatches++;
+                        }}
+                    }});
                 }}
+            }});
+
+            if (foundModules.size === 0) {{
+                alert('No matches found for "' + searchTerm + '"');
+                return;
             }}
+
+            // Highlight nav buttons for modules with matches
+            foundModules.forEach(moduleId => {{
+                const navButton = document.querySelector(`.nav-button[data-module="${{moduleId}}"]`);
+                if (navButton) {{
+                    navButton.classList.add('search-match');
+                }}
+            }});
+
+            // Auto-click the first matching module
+            const firstModuleId = Array.from(foundModules)[0];
+            const firstButton = document.querySelector(`.nav-button[data-module="${{firstModuleId}}"]`);
+            if (firstButton) {{
+                firstButton.click();
+
+                // Scroll to first highlighted item after a delay
+                setTimeout(() => {{
+                    const firstHighlight = document.querySelector('.search-highlight');
+                    if (firstHighlight) {{
+                        firstHighlight.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+                    }}
+                }}, 300);
+            }}
+
+            alert(`Found ${{totalMatches}} match(es) in ${{foundModules.size}} section(s). Highlighted sections are marked in yellow.`);
         }}
+
+        // Allow Enter key to trigger search
+        document.addEventListener('DOMContentLoaded', function() {{
+            const searchInput = document.getElementById('search-input');
+            if (searchInput) {{
+                searchInput.addEventListener('keypress', function(e) {{
+                    if (e.key === 'Enter') {{
+                        performSearch();
+                    }}
+                }});
+            }}
+        }});
 
         // Initialize theme from localStorage or default to dark mode
         document.addEventListener('DOMContentLoaded', function() {{
@@ -3187,35 +3362,108 @@ class HTMLReportGenerator:
             // Only switch to light if explicitly saved
             if (savedTheme === 'light') {{
                 body.classList.add('light-mode');
-                button.textContent = 'Light Mode';
+                button.textContent = 'Light Theme';
+            }} else {{
+                button.textContent = 'Dark Theme';
             }}
 
-            // Expand filesystem from hash on page load
-            expandFilesystemFromHash();
-        }});
+            // Setup navigation button click handlers
+            document.querySelectorAll('.nav-button').forEach(button => {{
+                button.addEventListener('click', function() {{
+                    // Remove active class from all buttons
+                    document.querySelectorAll('.nav-button').forEach(btn => {{
+                        btn.classList.remove('active');
+                    }});
+                    // Add active class to clicked button
+                    this.classList.add('active');
 
-        // Listen for hash changes (when clicking links)
-        window.addEventListener('hashchange', expandFilesystemFromHash);
+                    const moduleName = this.getAttribute('data-module');
+
+                    // Hide all content sections
+                    document.getElementById('default-message').style.display = 'none';
+                    document.querySelectorAll('.module-content').forEach(div => {{
+                        div.style.display = 'none';
+                    }});
+
+                    // Show selected module content
+                    const moduleContent = document.getElementById('module-' + moduleName);
+                    if (moduleContent) {{
+                        moduleContent.style.display = 'block';
+
+                        // Auto-expand sections based on module type
+                        const fullyExpandModules = ['executive-summary', 'recommendations', 'system-info', 'performance'];
+                        const primaryExpandModules = ['storage-mapping', 'filesystem-status', 'network-config', 'zones', 'veritas', 'security', 'log-analysis', 'software'];
+
+                        if (fullyExpandModules.includes(moduleName)) {{
+                            // Fully expand all collapsible sections
+                            moduleContent.querySelectorAll('.collapsible-section').forEach(section => {{
+                                const header = section.querySelector('.collapsible-header');
+                                const content = section.querySelector('.collapsible-content');
+                                const toggle = header.querySelector('.collapsible-toggle');
+                                if (content && !content.classList.contains('active')) {{
+                                    content.classList.add('active');
+                                    toggle.textContent = '−';
+                                }}
+                                // Also expand all sub-collapsibles
+                                section.querySelectorAll('.sub-collapsible').forEach(sub => {{
+                                    const subHeader = sub.querySelector('.sub-collapsible-header');
+                                    const subContent = sub.querySelector('.sub-collapsible-content');
+                                    const subToggle = subHeader.querySelector('.collapsible-toggle');
+                                    if (subContent && !subContent.classList.contains('active')) {{
+                                        subContent.classList.add('active');
+                                        subToggle.textContent = '−';
+                                    }}
+                                }});
+                            }});
+                        }} else if (primaryExpandModules.includes(moduleName)) {{
+                            // Expand only primary level sections, keep sub-sections collapsed
+                            moduleContent.querySelectorAll('.collapsible-section').forEach(section => {{
+                                const header = section.querySelector('.collapsible-header');
+                                const content = section.querySelector('.collapsible-content');
+                                const toggle = header.querySelector('.collapsible-toggle');
+                                if (content && !content.classList.contains('active')) {{
+                                    content.classList.add('active');
+                                    toggle.textContent = '−';
+                                }}
+                                // Keep sub-collapsibles collapsed
+                                section.querySelectorAll('.sub-collapsible').forEach(sub => {{
+                                    const subContent = sub.querySelector('.sub-collapsible-content');
+                                    const subToggle = sub.querySelector('.sub-collapsible-header .collapsible-toggle');
+                                    if (subContent && subContent.classList.contains('active')) {{
+                                        subContent.classList.remove('active');
+                                        subToggle.textContent = '+';
+                                    }}
+                                }});
+                            }});
+                        }}
+                    }}
+                }});
+            }});
+
+            // Auto-click Executive Summary on load
+            const execSummaryBtn = document.querySelector('.nav-button[data-module="executive-summary"]');
+            if (execSummaryBtn) {{
+                execSummaryBtn.click();
+            }}
+        }});
     </script>
 </head>
 <body>
-    <div class="container">
-        {self.generate_header()}
-        <div class="content">
-            {self.generate_executive_summary()}
-            {self.generate_recommendations()}
-            {self.generate_system_information()}
-            {self.generate_storage_mapping()}
-            {self.generate_filesystem_status()}
-            {self.generate_network_configuration()}
-            {self.generate_zones()}
-            {self.generate_veritas()}
-            {self.generate_performance_metrics()}
-            {self.generate_security_analysis()}
-            {self.generate_log_analysis()}
-            {self.generate_software_configuration()}
+    <div id="main-report">
+        {self.generate_system_info_bar()}
+
+        <div class="content-wrapper">
+            <div class="nav-pane">
+                {nav_buttons_html}
+            </div>
+
+            <div class="content-pane">
+                <div class="content-placeholder" id="default-message">
+                    Select a module from the navigation pane to view its analysis.
+                </div>
+                {module_content_html}
+            </div>
         </div>
-        {self.generate_footer()}
     </div>
 </body>
 </html>
@@ -3306,6 +3554,7 @@ def process_single_bundle(input_path: str, output_dir: Path) -> bool:
         # Check if input is an archive and extract if needed
         if is_archive(input_path):
             temp_dir = tempfile.mkdtemp(prefix="explorer_extract_")
+            _temp_dirs_to_cleanup.append(temp_dir)  # Track for cleanup
             print(f"  Created temporary directory: {temp_dir}")
             bundle_path = extract_archive(input_path, temp_dir)
             print(f"  Using extracted bundle: {bundle_path}\n")
@@ -3368,7 +3617,12 @@ def process_single_bundle(input_path: str, output_dir: Path) -> bool:
         # Clean up temporary directory if it was created
         if temp_dir and os.path.exists(temp_dir):
             print(f"  Cleaning up temporary directory: {temp_dir}")
-            shutil.rmtree(temp_dir)
+            try:
+                shutil.rmtree(temp_dir)
+                if temp_dir in _temp_dirs_to_cleanup:
+                    _temp_dirs_to_cleanup.remove(temp_dir)
+            except Exception as e:
+                print(f"  Warning: Failed to cleanup {temp_dir}: {e}")
 
 
 def find_explorer_bundles(search_dir: Path) -> list:

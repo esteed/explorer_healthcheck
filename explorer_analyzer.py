@@ -26,9 +26,21 @@ class SystemInfo:
     os_version: str = ""
     kernel_version: str = ""
     platform: str = ""
+    hardware_model: str = ""  # Hardware model from prtdiag/sysconfig
     num_cpus: int = 0
     uptime: str = ""
     last_reboot: str = ""
+    # Extended information from README
+    explorer_version: str = ""
+    explorer_patch: str = ""
+    hostid: str = ""
+    serial_number: str = ""
+    domain: str = ""
+    architecture: str = ""
+    kernel_arch: str = ""
+    collection_date: str = ""
+    customer_name: str = ""
+    modules_selected: str = ""
 
 
 @dataclass
@@ -279,8 +291,26 @@ class SANLun:
     sectors: int = 0
     is_gatekeeper: bool = False  # True if this is a gatekeeper LUN
     is_failed: bool = False  # True if disk failed (drive type unknown with no geometry)
+    ssd_instance: str = ""  # ssd instance number (e.g., "ssd1613")
     paths: List[FCPath] = field(default_factory=list)  # All OS paths to this physical LUN
     os_devices: List[str] = field(default_factory=list)  # All OS device names (c1t..d0, c2t..d0, etc.)
+
+
+@dataclass
+class LocalDisk:
+    """Local disk (non-SAN) information"""
+    device_name: str  # e.g., c1t0d0
+    vendor: str = ""  # e.g., LSILOGIC
+    product: str = ""  # e.g., LogicalVolume
+    model: str = ""  # e.g., 3000
+    size_gb: float = 0.0  # Size in GB
+    cylinders: int = 0
+    heads: int = 0
+    sectors: int = 0
+    device_path: str = ""  # Physical device path
+    is_hardware_raid: bool = False  # True if this is a hardware RAID volume
+    raid_type: str = ""  # e.g., "Hardware RAID (LSILOGIC)", "SVM", "ZFS", "Unknown"
+    paths: List[str] = field(default_factory=list)  # Device paths (usually 1-2 for local)
 
 
 @dataclass
@@ -292,6 +322,7 @@ class HBAPort:
     status: str = "UNKNOWN"  # CONNECTED, NOT CONNECTED
     port_number: int = 0  # Port number (0, 1, etc.)
     pci_slot: str = ""  # PCI slot identifier
+    cfg_device: str = ""  # /dev/cfg device (e.g., /dev/cfg/c1)
 
 
 @dataclass
@@ -303,6 +334,7 @@ class StorageTopology:
     vxvm_disk_groups: List[VxVMDiskGroup] = field(default_factory=list)
     filesystem_usage: List[FilesystemUsage] = field(default_factory=list)
     san_luns: List[SANLun] = field(default_factory=list)  # SAN LUN mapping
+    local_disks: List[LocalDisk] = field(default_factory=list)  # Local (non-SAN) disks
     hba_ports: List[HBAPort] = field(default_factory=list)  # HBA ports
     vxvm_os_device_map: Dict[str, str] = field(default_factory=dict)  # da_name -> os_device (without slice)
 
@@ -567,6 +599,107 @@ class ExplorerParser:
                 match = re.search(r'NumCPU\s*=\s*(\d+)', verbatim)
                 if match:
                     info.num_cpus = int(match.group(1))
+
+        # Parse README for extended explorer information
+        readme_file = self.bundle_path / "README"
+        if readme_file.exists():
+            try:
+                with open(readme_file, 'r', encoding='utf-8', errors='ignore') as f:
+                    readme_content = f.read()
+
+                    # Extract Explorer version
+                    match = re.search(r'ORACLE EXPLORER DATA COLLECTOR \(Version ([^\)]+)\)', readme_content)
+                    if match:
+                        info.explorer_version = match.group(1)
+
+                    # Extract patch level
+                    match = re.search(r'Patch level:\s+([^\s]+)', readme_content)
+                    if match:
+                        info.explorer_patch = match.group(1)
+
+                    # Extract hostid
+                    match = re.search(r'Hostid:\s+(\S+)', readme_content)
+                    if match:
+                        info.hostid = match.group(1)
+
+                    # Extract serial number
+                    match = re.search(r'System Serial number:\s+(.+)', readme_content)
+                    if match:
+                        info.serial_number = match.group(1).strip()
+
+                    # Extract domain
+                    match = re.search(r'Domain:\s+(.+)', readme_content)
+                    if match:
+                        info.domain = match.group(1).strip()
+
+                    # Extract architecture info
+                    match = re.search(r'Application architecture:\s+(\S+)', readme_content)
+                    if match:
+                        info.architecture = match.group(1)
+
+                    match = re.search(r'Kernel architecture:\s+(\S+)', readme_content)
+                    if match:
+                        info.kernel_arch = match.group(1)
+
+                    # Extract collection date
+                    match = re.search(r'Date:\s+(.+)', readme_content)
+                    if match:
+                        info.collection_date = match.group(1).strip()
+
+                    # Extract customer name
+                    match = re.search(r'Customer Name:\s+(.+)', readme_content)
+                    if match:
+                        info.customer_name = match.group(1).strip()
+
+                    # Extract modules (first 10 for display)
+                    match = re.search(r'Modules selected:\s+(.+)', readme_content)
+                    if match:
+                        modules = match.group(1).strip().split(',')
+                        info.modules_selected = ', '.join(modules[:10])
+                        if len(modules) > 10:
+                            info.modules_selected += f' ... (+{len(modules)-10} more)'
+
+            except Exception as e:
+                pass  # README parsing is optional, don't fail if it errors
+
+        # Extract hardware model from sysconfig/prtdiag files
+        prtdiag_paths = [
+            self.bundle_path / "sysconfig" / "prtdiag-v.out",
+            self.bundle_path / "sysconfig" / "prtdiag.out",
+        ]
+
+        for prtdiag_path in prtdiag_paths:
+            if prtdiag_path.exists():
+                try:
+                    with open(prtdiag_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        first_line = f.readline().strip()
+
+                        # Extract hardware model from first line
+                        # Format: "System Configuration:  Sun Microsystems  sun4u SPARC Enterprise M5000 Server"
+                        # Format: "System Configuration:  Oracle Corporation  sun4v Sun Netra T5220"
+                        if first_line.startswith('System Configuration:'):
+                            # Remove the prefix
+                            config_line = first_line.replace('System Configuration:', '').strip()
+                            # Split by spaces and skip manufacturer and architecture
+                            parts = config_line.split()
+                            # Skip manufacturer (e.g., "Sun Microsystems" or "Oracle Corporation")
+                            # and architecture (e.g., "sun4u" or "sun4v")
+                            # The hardware model is everything after those
+                            if len(parts) >= 3:
+                                # Find the architecture (sun4u or sun4v)
+                                arch_idx = -1
+                                for idx, part in enumerate(parts):
+                                    if part.lower() in ['sun4u', 'sun4v']:
+                                        arch_idx = idx
+                                        break
+
+                                if arch_idx >= 0 and arch_idx + 1 < len(parts):
+                                    # Everything after the architecture is the hardware model
+                                    info.hardware_model = ' '.join(parts[arch_idx + 1:])
+                                    break
+
+                except Exception:
+                    pass  # Hardware model extraction is optional
 
         return info
 
@@ -1929,9 +2062,17 @@ class ExplorerParser:
                     elif line.startswith('DESC:'):
                         current_pkg.description = line.split(':', 1)[1].strip()
                     elif 'installed pathnames' in line:
-                        current_pkg.files_count = line.split()[0]
+                        # Line format: "FILES:     1218 installed pathnames"
+                        # After split: ['FILES:', '1218', 'installed', 'pathnames']
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            current_pkg.files_count = parts[1]
                     elif 'blocks used' in line:
-                        current_pkg.blocks_used = line.split()[0]
+                        # Line format: "195176 blocks used (approx)"
+                        # After split: ['195176', 'blocks', 'used', '(approx)']
+                        parts = line.split()
+                        if len(parts) >= 1 and parts[0].isdigit():
+                            current_pkg.blocks_used = parts[0]
 
         # Add last package
         if current_pkg:
@@ -2247,7 +2388,71 @@ class ExplorerParser:
                     )
                     ports.append(port)
 
+        # Parse cfg device mapping and add to ports
+        cfg_map = self.parse_cfg_device_map()
+        for port in ports:
+            # Try to match device path to cfg device
+            # The device path might be like /devices/.../fp@0,0
+            # and cfg device might be linked to /devices/.../fp@0,0:devctl
+            for dev_path, cfg_dev in cfg_map.items():
+                if port.device_path in dev_path:
+                    port.cfg_device = cfg_dev
+                    break
+
         return ports
+
+    def parse_cfg_device_map(self) -> Dict[str, str]:
+        """Parse ls-l_dev_cfg.out to map device paths to /dev/cfg/c# devices"""
+        cfg_map = {}
+        cfg_file = self.bundle_path / "disks" / "ls-l_dev_cfg.out"
+
+        if not cfg_file.exists():
+            return cfg_map
+
+        try:
+            with open(cfg_file, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    # Match lines like: lrwxrwxrwx   1 root  root  57 Jan 15 10:30 c1 -> ../../devices/pci@0,600000/pci@0/pci@9/lpfc@0/fp@0,0:devctl
+                    match = re.match(r'.*\s+(c\d+)\s+->\s+(\.\./\.\./devices/.+)', line)
+                    if match:
+                        cfg_name = match.group(1)
+                        device_link = match.group(2)
+                        # Normalize the device path by removing ../../
+                        device_path = device_link.replace('../../', '/')
+                        cfg_dev = f"/dev/cfg/{cfg_name}"
+                        cfg_map[device_path] = cfg_dev
+        except Exception as e:
+            pass  # Silently handle parsing errors
+
+        return cfg_map
+
+    def parse_ssd_instance_map(self) -> Dict[str, str]:
+        """Parse message files to map WWN+LUN to ssd instance numbers
+        Returns dict with key 'wwn_lun' (e.g., '5006016d48e00f85_0') -> ssd instance (e.g., 'ssd1613')
+        """
+        ssd_map = {}
+        messages_dir = self.bundle_path / "messages"
+
+        if not messages_dir.exists():
+            return ssd_map
+
+        try:
+            for msg_file in messages_dir.glob("*"):
+                with open(msg_file, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        # Match pattern: WARNING: .../ssd@w5006016d48e00f85,0 (ssd1613):
+                        match = re.search(r'/ssd@w([0-9a-fA-F]+),([0-9a-fA-F]+)\s+\((ssd\d+)\)', line)
+                        if match:
+                            wwn = match.group(1).lower()
+                            lun_hex = match.group(2)
+                            ssd_instance = match.group(3)
+                            # Create key as wwn_lunhex
+                            key = f"{wwn}_{lun_hex}"
+                            ssd_map[key] = ssd_instance
+        except Exception as e:
+            pass  # Silently handle parsing errors
+
+        return ssd_map
 
     def parse_vxvm_os_device_map(self) -> Dict[str, str]:
         """Parse vxdisk-list to map VxVM da_name to OS device name"""
@@ -2276,6 +2481,90 @@ class ExplorerParser:
                         device_map[da_name] = base_device
 
         return device_map
+
+    def parse_local_disks(self) -> List[LocalDisk]:
+        """Parse format.out to identify local (non-SAN) disks"""
+        local_disks = []
+        format_file = self.bundle_path / "disks" / "format.out"
+
+        if not format_file.exists():
+            return local_disks
+
+        with open(format_file, 'r', encoding='utf-8', errors='ignore') as f:
+            content = f.read()
+
+        # Find the AVAILABLE DISK SELECTIONS section
+        if 'AVAILABLE DISK SELECTIONS:' not in content:
+            return local_disks
+
+        # Split by disk entries
+        disk_section = content.split('AVAILABLE DISK SELECTIONS:')[1]
+        disk_entries = disk_section.split('\n')
+
+        current_disk = None
+        for line in disk_entries:
+            line = line.strip()
+
+            # Look for disk entry line
+            # Format: "0. c1t0d0 <LSILOGIC-LogicalVolume-3000 cyl 65533 alt 2 hd 32 sec 279>"
+            if re.match(r'^\d+\.\s+c\d+t\d+d\d+', line):
+                # Extract device name
+                match = re.match(r'^\d+\.\s+(c\d+t\d+d\d+)\s+<(.+?)>', line)
+                if match:
+                    device_name = match.group(1)
+                    disk_info = match.group(2)
+
+                    # Parse disk info: "LSILOGIC-LogicalVolume-3000 cyl 65533 alt 2 hd 32 sec 279"
+                    parts = disk_info.split()
+                    vendor_product = parts[0] if parts else ""
+
+                    # Split vendor-product-model by dashes
+                    vp_parts = vendor_product.split('-')
+                    vendor = vp_parts[0] if len(vp_parts) > 0 else ""
+                    product = vp_parts[1] if len(vp_parts) > 1 else ""
+                    model = vp_parts[2] if len(vp_parts) > 2 else ""
+
+                    # Extract geometry
+                    cyl = heads = sec = 0
+                    for i, part in enumerate(parts):
+                        if part == 'cyl' and i + 1 < len(parts):
+                            cyl = int(parts[i + 1])
+                        elif part == 'hd' and i + 1 < len(parts):
+                            heads = int(parts[i + 1])
+                        elif part == 'sec' and i + 1 < len(parts):
+                            sec = int(parts[i + 1])
+
+                    # Calculate size in GB (cyl * heads * sec * 512 bytes / 1024^3)
+                    size_gb = (cyl * heads * sec * 512) / (1024 ** 3) if cyl and heads and sec else 0
+
+                    # Determine if it's hardware RAID
+                    is_hardware_raid = False
+                    raid_type = "Unknown"
+                    if 'LogicalVolume' in product or 'RAID' in product.upper():
+                        is_hardware_raid = True
+                        raid_type = f"Hardware RAID ({vendor})"
+
+                    current_disk = LocalDisk(
+                        device_name=device_name,
+                        vendor=vendor,
+                        product=product,
+                        model=model,
+                        size_gb=size_gb,
+                        cylinders=cyl,
+                        heads=heads,
+                        sectors=sec,
+                        is_hardware_raid=is_hardware_raid,
+                        raid_type=raid_type
+                    )
+                    local_disks.append(current_disk)
+
+            # Next line is the device path
+            elif current_disk and line.startswith('/'):
+                current_disk.device_path = line
+                current_disk.paths.append(line)
+                current_disk = None
+
+        return local_disks
 
 
 
@@ -2739,6 +3028,14 @@ class HealthAnalyzer:
         total_paths = sum(len(lun.paths) for lun in san_luns)
         print(f"  Total {total_paths} path(s) mapped to {len(san_luns)} LUN(s)")
 
+        # Map ssd instances to LUNs
+        print("Mapping ssd# instances to LUNs...")
+        ssd_instance_map = self.parser.parse_ssd_instance_map()
+        for lun in san_luns:
+            key = f"{lun.node_wwn}_{lun.lun_hex}"
+            if key in ssd_instance_map:
+                lun.ssd_instance = ssd_instance_map[key]
+
         gatekeeper_count = sum(1 for lun in san_luns if lun.is_gatekeeper)
         failed_count = sum(1 for lun in san_luns if lun.is_failed)
         if gatekeeper_count > 0:
@@ -2750,11 +3047,20 @@ class HealthAnalyzer:
         hba_ports = self.parser.parse_hba_ports()
         print(f"  Found {len(hba_ports)} HBA port(s)")
 
+        print("Parsing local disks...")
+        local_disks = self.parser.parse_local_disks()
+        print(f"  Found {len(local_disks)} local disk(s)")
+        if local_disks:
+            for disk in local_disks:
+                raid_status = f" ({disk.raid_type})" if disk.is_hardware_raid else ""
+                print(f"    {disk.device_name}: {disk.vendor} {disk.product} - {disk.size_gb:.1f} GB{raid_status}")
+
         print("Building storage topology...")
         storage_topology = self.parser.build_storage_topology(
             filesystems, svm_devices, svm_replicas, self.vxvm_disk_groups, filesystem_usage
         )
         storage_topology.san_luns = san_luns
+        storage_topology.local_disks = local_disks
         storage_topology.hba_ports = hba_ports
         print(f"  Mapped {len(storage_topology.filesystems)} filesystem(s) to storage")
 
