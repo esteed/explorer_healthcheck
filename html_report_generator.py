@@ -200,7 +200,9 @@ class HTMLReportGenerator:
                 flex: 1;
                 background-color: var(--bg-primary);
                 overflow-y: auto;
+                overflow-x: auto;
                 padding: 20px;
+                max-width: 100%;
             }
 
             .content-placeholder {
@@ -212,6 +214,8 @@ class HTMLReportGenerator:
 
             .module-content {
                 color: var(--text-primary);
+                max-width: 100%;
+                overflow-x: auto;
             }
 
             /* Collapsible sections (within modules) */
@@ -1378,12 +1382,16 @@ class HTMLReportGenerator:
         info = self.report.system_info
         topology = self.report.storage_topology
 
-        # Calculate storage totals
+        # Calculate storage totals from all disks (local + SAN)
         total_storage_gb = 0
+        if topology and topology.local_disks:
+            for disk in topology.local_disks:
+                total_storage_gb += disk.size_gb
+
+        # Calculate used storage from filesystem usage
         used_storage_gb = 0
         if topology and topology.filesystem_usage:
             for usage in topology.filesystem_usage:
-                total_storage_gb += usage.size_kb / 1024 / 1024
                 used_storage_gb += usage.used_kb / 1024 / 1024
 
         free_storage_gb = total_storage_gb - used_storage_gb
@@ -1681,16 +1689,30 @@ class HTMLReportGenerator:
                     fs_links.append(fs_link)
                 fs_info = f" - FS: {', '.join(fs_links)}"
 
+            # Build multipath info string
+            multipath_info = ""
+            if lun.total_path_count > 0:
+                multipath_info = f" - Multipath: {lun.operational_path_count}/{lun.total_path_count} paths operational"
+            elif len(lun.paths) > 0:
+                multipath_info = f" - {len(lun.paths)} path(s)"
+
             html += f"""
             <div class="sub-collapsible {lun_class}">
                 <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
-                    <span><strong>{lun_id}</strong> {ssd_instance} - {vendor_product} {lun.model} - {size_str} - {len(lun.paths)} path(s){fs_info}{status_label}</span>
+                    <span><strong>{lun_id}</strong> {ssd_instance} - {vendor_product} {lun.model} - {size_str}{multipath_info}{fs_info}{status_label}</span>
                     <span class="collapsible-toggle">+</span>
                 </div>
                 <div class="sub-collapsible-content">
                     <p style="margin-bottom: 15px; font-size: 0.9em;">
                         <strong>Node WWN:</strong> {lun.node_wwn.upper()}<br>
-                        <strong>OS Devices:</strong> {os_devices_str}
+                        <strong>OS Devices:</strong> {os_devices_str}"""
+
+            if lun.total_path_count > 0:
+                path_status_color = "#28a745" if lun.operational_path_count == lun.total_path_count else "#dc3545"
+                html += f"""<br>
+                        <strong>Multipath Configuration:</strong> <span style="color: {path_status_color}; font-weight: 600;">{lun.operational_path_count}/{lun.total_path_count} paths operational</span>"""
+
+            html += """
                     </p>
                     <div class="lun-diagram">
             """
@@ -1809,6 +1831,147 @@ class HTMLReportGenerator:
                                     <strong>Physical Path:</strong> {disk.device_path}
                                 </div>
                             </div>
+                        </div>
+                    </div>
+                </div>
+                """
+
+        # Orphaned Storage Section
+        # Identify LUNs that are presented but not in use
+        orphaned_luns = []
+        if topology.san_luns:
+            # Build set of all devices in use
+            used_devices = set()
+
+            # Add VxVM devices
+            for os_device in topology.vxvm_os_device_map.values():
+                # Remove slice number if present to get base device
+                base_device = os_device.split('s')[0] if 's' in os_device.split('/')[-1] else os_device
+                used_devices.add(base_device)
+                used_devices.add(os_device)  # Also add with slice
+
+            # Add SVM devices
+            for svm_dev in topology.svm_devices:
+                for submirror in svm_dev.submirrors:
+                    for slice_obj in submirror.slices:
+                        if slice_obj.physical_disk:
+                            used_devices.add(slice_obj.physical_disk)
+                        if slice_obj.device:
+                            used_devices.add(slice_obj.device)
+
+            # Add SVM replica devices
+            for replica in topology.svm_replicas:
+                if replica.device:
+                    # Extract device name from /dev/dsk/c0t0d0s7 format
+                    device_name = replica.device.split('/')[-1]
+                    base_device = device_name.split('s')[0] if 's' in device_name else device_name
+                    used_devices.add(base_device)
+                    used_devices.add(device_name)
+
+            # Add directly mounted filesystem devices
+            for fs in topology.filesystems:
+                if fs.device and not fs.device.startswith('/dev/md/') and not fs.device.startswith('/dev/vx/'):
+                    # Extract device name
+                    device_name = fs.device.split('/')[-1]
+                    base_device = device_name.split('s')[0] if 's' in device_name else device_name
+                    used_devices.add(base_device)
+                    used_devices.add(device_name)
+
+            # Check each LUN to see if it's orphaned
+            for lun in topology.san_luns:
+                # Skip gatekeepers and failed LUNs
+                if lun.is_gatekeeper or lun.is_failed:
+                    continue
+
+                # Check if any of this LUN's os_devices are in use
+                lun_in_use = False
+                for os_dev in lun.os_devices:
+                    # Remove slice number to get base device
+                    base_dev = os_dev.split('s')[0] if 's' in os_dev.split('/')[-1] else os_dev
+                    if base_dev in used_devices or os_dev in used_devices:
+                        lun_in_use = True
+                        break
+
+                if not lun_in_use:
+                    orphaned_luns.append(lun)
+
+        # Display orphaned storage section if there are any
+        if orphaned_luns:
+            html += """
+                <h3 style="margin-top: 40px; margin-bottom: 20px; padding-top: 20px; border-top: 2px solid var(--border-color);">Orphaned Storage</h3>
+                <div class="gatekeeper-notice" style="background: #fff3cd; border-left-color: #ffc107; color: #856404; margin-bottom: 20px;">
+                    ⚠️ <strong>ATTENTION:</strong> The following LUNs are presented to this server but are not currently in use by any volume manager (VxVM/SVM) or filesystem.
+                    These may be spare capacity, decommissioned storage, or require investigation.
+                </div>
+                <p style="margin-bottom: 20px; line-height: 1.6;">
+                    Orphaned LUNs are storage devices visible to the operating system but not configured for use. They consume HBA/SAN resources
+                    and may represent unused capacity that could be reclaimed or storage that should be configured.
+                </p>
+            """
+
+            for lun in sorted(orphaned_luns, key=lambda x: x.lun_decimal):
+                size_str = self._format_storage_mb(lun.size_mb) if lun.size_mb > 0 else "Unknown"
+                vendor_product = f"{lun.vendor} {lun.product}" if lun.vendor else "Unknown"
+                lun_id = f"LUN {lun.lun_decimal} (0x{lun.lun_hex})"
+                os_devices_str = ", ".join(lun.os_devices) if lun.os_devices else "None"
+
+                html += f"""
+                <div class="sub-collapsible fs-utilization-warning">
+                    <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                        <span><strong>{lun_id}</strong> - {vendor_product} {lun.model} - {size_str} - {len(lun.paths)} path(s) - UNUSED</span>
+                        <span class="collapsible-toggle">+</span>
+                    </div>
+                    <div class="sub-collapsible-content">
+                        <p style="margin-bottom: 15px; font-size: 0.9em;">
+                            <strong>Node WWN:</strong> {lun.node_wwn.upper()}<br>
+                            <strong>OS Devices:</strong> {os_devices_str}<br>
+                            <strong>Status:</strong> <span style="color: #856404; font-weight: 600;">Not in use by VxVM, SVM, or any filesystem</span>
+                        </p>
+                        <div class="lun-diagram">
+                """
+
+                if lun.paths:
+                    path_num = 1
+                    for path in lun.paths:
+                        hba_label = path.hba_device_path
+                        cfg_device = hba_to_cfg.get(path.hba_device_path, "")
+
+                        html += f"""
+                        <div class="path-group">
+                            <div class="path-label">Path {path_num}: {path.os_device}</div>
+                            <div class="lun-row">
+                                <div class="lun-box">
+                                    <div><strong>{path.os_device}</strong></div>
+                                    <div class="lun-info-badge">{size_str}</div>
+                                    <div class="lun-info-badge" style="font-size: 0.7em;">{path.logical_path}</div>
+                                </div>
+                                <div class="connection-line"></div>
+                                <div class="hba-box">
+                                    <div><strong>HBA</strong></div>
+                                    {'<div class="lun-info-badge" style="font-size: 0.75em;">' + cfg_device + '</div>' if cfg_device else ''}
+                                    <div class="lun-info-badge" style="font-size: 0.65em;">{hba_label}</div>
+                                </div>
+                                <div class="connection-line"></div>
+                                <div class="san-port-box">
+                                    <div><strong>SAN Target Port</strong></div>
+                                    <div class="lun-info-badge" style="font-size: 0.75em;">{path.target_port_wwn.upper()}</div>
+                                </div>
+                                <div class="connection-line"></div>
+                                <div class="san-lun-box">
+                                    <div><strong>Storage LUN</strong></div>
+                                    {'<div class="lun-info-badge" style="font-size: 0.8em;">' + lun.ssd_instance + '</div>' if lun.ssd_instance else ''}
+                                    <div class="lun-info-badge" style="font-size: 0.75em;">{lun.node_wwn.upper()}</div>
+                                    <div class="lun-info-badge">LUN 0x{lun.lun_hex}</div>
+                                </div>
+                            </div>
+                            <div style="font-size: 0.75em; color: #666; margin-top: 5px;">
+                                <strong>Physical Path:</strong> {path.physical_path}
+                            </div>
+                        </div>
+                        """
+                        path_num += 1
+
+                html += """
                         </div>
                     </div>
                 </div>
@@ -2064,6 +2227,138 @@ class HTMLReportGenerator:
                 </div>
                     """
 
+        # ZFS Pools and Datasets Section
+        if topology and topology.zpools:
+            html += """
+            <h4 style="margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">ZFS Storage Pools</h4>
+            """
+            for pool in topology.zpools:
+                pool_health_color = "#28a745" if pool.health == "ONLINE" else "#ffc107" if pool.health == "DEGRADED" else "#dc3545"
+
+                html += f"""
+            <div class="sub-collapsible" style="margin-bottom: 15px;">
+                <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                    <span><strong>{pool.name}</strong> - ZFS Pool - <span style="color: {pool_health_color}; font-weight: 600;">{pool.health}</span> - {self._format_storage_gb(pool.size_gb)} ({pool.capacity_pct:.1f}% used)</span>
+                    <span class="collapsible-toggle">+</span>
+                </div>
+                <div class="sub-collapsible-content">
+                    <table class="data-table">
+                        <tr>
+                            <th>Pool Name</th>
+                            <th>State</th>
+                            <th>Total Size</th>
+                            <th>Allocated</th>
+                            <th>Free</th>
+                            <th>Capacity</th>
+                        </tr>
+                        <tr>
+                            <td><strong>{pool.name}</strong></td>
+                            <td style="color: {pool_health_color};">{pool.health}</td>
+                            <td>{self._format_storage_gb(pool.size_gb)}</td>
+                            <td>{self._format_storage_gb(pool.allocated_gb)}</td>
+                            <td>{self._format_storage_gb(pool.free_gb)}</td>
+                            <td>{pool.capacity_pct:.1f}%</td>
+                        </tr>
+                    </table>
+
+                    <h5 style="margin-top: 15px; margin-bottom: 10px;">Pool Configuration</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Device</th>
+                            <th>Type</th>
+                            <th>State</th>
+                            <th>Read Errors</th>
+                            <th>Write Errors</th>
+                            <th>Checksum Errors</th>
+                        </tr>
+            """
+                for device in pool.devices:
+                    device_color = "#28a745" if device.state == "ONLINE" else "#dc3545"
+                    # Top-level devices (mirrors, raidz, standalone disks)
+                    html += f"""
+                        <tr>
+                            <td><strong>{device.name}</strong></td>
+                            <td>{device.type}</td>
+                            <td style="color: {device_color};">{device.state}</td>
+                            <td>{device.read_errors}</td>
+                            <td>{device.write_errors}</td>
+                            <td>{device.cksum_errors}</td>
+                        </tr>
+                    """
+                    # If this is a mirror/raidz with child devices, show them indented
+                    if device.devices:
+                        for child_device in device.devices:
+                            html += f"""
+                        <tr>
+                            <td>&nbsp;&nbsp;&nbsp;&nbsp;⌞ {child_device}</td>
+                            <td>leaf vdev</td>
+                            <td colspan="4" style="color: #666; font-style: italic;">Member of {device.name}</td>
+                        </tr>
+                            """
+
+                html += """
+                    </table>
+            """
+
+                if pool.scan_status:
+                    html += f"""
+                    <p style="margin-top: 10px;"><strong>Last Scan:</strong> {pool.scan_status}</p>
+                """
+
+                if pool.errors and pool.errors != "No known data errors":
+                    html += f"""
+                    <p style="margin-top: 10px; color: #dc3545;"><strong>Errors:</strong> {pool.errors}</p>
+                """
+
+                html += """
+                </div>
+            </div>
+                """
+
+        # ZFS Datasets Section
+        if topology.zfs_datasets:
+            html += """
+            <h4 style="margin-top: 30px; margin-bottom: 15px; border-bottom: 2px solid var(--border-color); padding-bottom: 8px;">ZFS Filesystems and Volumes</h4>
+            <table class="data-table">
+                <tr>
+                    <th>Dataset Name</th>
+                    <th>Type</th>
+                    <th>Mountpoint</th>
+                    <th>Used</th>
+                    <th>Available</th>
+                    <th>Referenced</th>
+                    <th>% Used</th>
+                </tr>
+            """
+
+            for dataset in sorted(topology.zfs_datasets, key=lambda d: d.name):
+                ds_type = "Filesystem" if dataset.is_filesystem else "Volume"
+                indent_level = dataset.name.count('/') * 2
+                indent = "&nbsp;" * indent_level
+
+                # Calculate percentage based on referenced space
+                total_space = dataset.referenced_gb + dataset.available_gb
+                pct_used = (dataset.referenced_gb / total_space * 100) if total_space > 0 else 0
+
+                # Color code the percentage
+                pct_color = "#28a745" if pct_used < 70 else "#ffc107" if pct_used < 90 else "#dc3545"
+
+                html += f"""
+                <tr>
+                    <td>{indent}{dataset.name.split('/')[-1] if '/' in dataset.name else dataset.name}</td>
+                    <td>{ds_type}</td>
+                    <td>{dataset.mountpoint if dataset.mountpoint else '-'}</td>
+                    <td>{self._format_storage_gb(dataset.used_gb)}</td>
+                    <td>{self._format_storage_gb(dataset.available_gb)}</td>
+                    <td>{self._format_storage_gb(dataset.referenced_gb)}</td>
+                    <td style="color: {pct_color}; font-weight: 600;">{pct_used:.1f}%</td>
+                </tr>
+                """
+
+            html += """
+            </table>
+            """
+
         html += """
             </div>
         </div>
@@ -2076,9 +2371,9 @@ class HTMLReportGenerator:
         <div class="collapsible-section">
             <div class="collapsible-header" onclick="toggleCollapsible(this)">
                 <h3>Network Configuration</h3>
-                <span class="collapsible-toggle">+</span>
+                <span class="collapsible-toggle">−</span>
             </div>
-            <div class="collapsible-content">
+            <div class="collapsible-content active">
         """
 
         if not self.report.network_interfaces:
@@ -2121,7 +2416,8 @@ class HTMLReportGenerator:
                                     <th>Interface</th>
                                     <th>Type</th>
                                     <th>Status</th>
-                                    <th>IP Address</th>
+                                    <th>IPv4 Address</th>
+                                    <th>IPv6 Address</th>
                                     <th>MAC Address</th>
                                     <th>MTU</th>
                                     <th>Zone</th>
@@ -2131,23 +2427,12 @@ class HTMLReportGenerator:
                                     <td>{iface.type}</td>
                                     <td style="color: {status_color}; font-weight: 600;">{iface.status or 'unknown'}</td>
                                     <td>{iface.ip_address or 'N/A'}</td>
+                                    <td>{iface.ipv6_address or 'N/A'}</td>
                                     <td>{iface.mac_address or 'N/A'}</td>
                                     <td>{iface.mtu or 'N/A'}</td>
                                     <td>{iface.zone or 'Global Zone'}</td>
                                 </tr>
                     """
-
-                    # Add slave interfaces row if this is an aggregation with slaves
-                    if iface.type == "aggregation" and iface.slave_interfaces:
-                        slaves_html = ", ".join([f"<strong>{slave}</strong>" for slave in iface.slave_interfaces])
-                        html += f"""
-                                <tr>
-                                    <td colspan="7" style="padding-left: 20px;">
-                                        <strong>Slave Interfaces:</strong> {slaves_html}
-                                        {f' (Aggregation Key: {iface.aggregation_key})' if iface.aggregation_key else ''}
-                                    </td>
-                                </tr>
-                        """
 
                     # Add virtual interfaces under this physical interface
                     if iface.name in physical_interfaces and physical_interfaces[iface.name]:
@@ -2160,6 +2445,7 @@ class HTMLReportGenerator:
                                     <td>{virtual_iface.type}</td>
                                     <td style="color: {v_status_color}; font-weight: 600;">{virtual_iface.status or 'unknown'}</td>
                                     <td>{virtual_iface.ip_address or 'N/A'}</td>
+                                    <td>{virtual_iface.ipv6_address or 'N/A'}</td>
                                     <td>{virtual_iface.mac_address or 'N/A'}</td>
                                     <td>{virtual_iface.mtu or 'N/A'}</td>
                                     <td><strong>{v_zone_info}</strong></td>
@@ -2168,9 +2454,289 @@ class HTMLReportGenerator:
 
                     html += """
                             </table>
+                    """
+
+                    # Add slave interfaces as a collapsed section if this is an aggregation with slaves
+                    if iface.type == "aggregation" and iface.slave_interfaces:
+                        slave_details = []
+                        for slave in iface.slave_interfaces:
+                            slave_details.append(f"<li><strong>{slave}</strong></li>")
+
+                        html += f"""
+                            <div class="sub-collapsible" style="margin-top: 10px;">
+                                <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                                    <span><strong>Slave Interfaces</strong> ({len(iface.slave_interfaces)} members{f', Aggregation Key: {iface.aggregation_key}' if iface.aggregation_key else ''})</span>
+                                    <span class="collapsible-toggle">+</span>
+                                </div>
+                                <div class="sub-collapsible-content">
+                                    <ul style="margin: 10px 0; padding-left: 20px;">
+                                        {''.join(slave_details)}
+                                    </ul>
+                                </div>
+                            </div>
+                        """
+
+                    html += """
                         </div>
                     </div>
                     """
+
+        html += """
+            </div>
+        </div>
+        """
+        return html
+
+    def generate_ldoms(self) -> str:
+        """Generate LDOMs module showing all logical domains"""
+        if not self.report.ldoms:
+            return ""
+
+        html = """
+        <div class="collapsible-section">
+            <div class="collapsible-header" onclick="toggleCollapsible(this)">
+                <h3>Logical Domains (LDOMs)</h3>
+                <span class="collapsible-toggle">−</span>
+            </div>
+            <div class="collapsible-content active">
+                <p style="margin-bottom: 20px; line-height: 1.6;">
+                    Oracle VM Server for SPARC (formerly Logical Domains or LDOMs) provides virtualization for SPARC systems.
+                    The primary domain (control domain) manages resources and provides I/O services to guest domains.
+                </p>
+        """
+
+        # Separate primary from guest domains
+        primary_ldoms = [ldom for ldom in self.report.ldoms if ldom.is_primary]
+        guest_ldoms = [ldom for ldom in self.report.ldoms if not ldom.is_primary]
+
+        # Show primary domain first
+        for ldom in primary_ldoms + guest_ldoms:
+            state_color = "#28a745" if ldom.state == "active" else "#ffc107" if ldom.state == "bound" else "#6c757d"
+
+            html += f"""
+            <div id="ldom-{ldom.name}" class="sub-collapsible" style="margin-bottom: 15px;">
+                <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
+                    <span><strong>{ldom.name}</strong>{' (PRIMARY)' if ldom.is_primary else ''} - <span style="color: {state_color}; font-weight: 600;">{ldom.state.upper()}</span> - {ldom.vcpu_count} vCPUs, {ldom.memory_str} RAM</span>
+                    <span class="collapsible-toggle">+</span>
+                </div>
+                <div class="sub-collapsible-content">
+                    <h5 style="margin-top: 0;">Basic Information</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Attribute</th>
+                            <th>Value</th>
+                        </tr>
+                        <tr>
+                            <td>Domain Name</td>
+                            <td><strong>{ldom.name}</strong></td>
+                        </tr>
+                        <tr>
+                            <td>State</td>
+                            <td style="color: {state_color};"><strong>{ldom.state}</strong></td>
+                        </tr>
+                        <tr>
+                            <td>Uptime</td>
+                            <td>{ldom.uptime or 'N/A'}</td>
+                        </tr>
+                        <tr>
+                            <td>Soft State</td>
+                            <td>{ldom.softstate or 'N/A'}</td>
+                        </tr>
+                        <tr>
+                            <td>UUID</td>
+                            <td style="font-size: 0.9em;">{ldom.uuid or 'N/A'}</td>
+                        </tr>
+                        <tr>
+                            <td>MAC Address</td>
+                            <td>{ldom.mac_address or 'N/A'}</td>
+                        </tr>
+                        <tr>
+                            <td>Host ID</td>
+                            <td>{ldom.hostid or 'N/A'}</td>
+                        </tr>
+                    </table>
+
+                    <h5 style="margin-top: 20px;">Resources</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Resource</th>
+                            <th>Allocation</th>
+                            <th>Utilization</th>
+                        </tr>
+                        <tr>
+                            <td>Virtual CPUs</td>
+                            <td>{ldom.vcpu_count} vCPUs</td>
+                            <td>{ldom.util_pct:.1f}% utilized ({ldom.norm_pct:.1f}% normalized)</td>
+                        </tr>
+                        <tr>
+                            <td>Memory</td>
+                            <td>{ldom.memory_str} ({ldom.memory_gb:.1f} GB)</td>
+                            <td>{len(ldom.memory_blocks)} memory block(s)</td>
+                        </tr>
+                        <tr>
+                            <td>CPU Cores</td>
+                            <td>{len(ldom.cores)} core(s) allocated</td>
+                            <td>{'Primary domain has all cores' if ldom.is_primary else f'{sum(len(c.cpuset) for c in ldom.cores)} physical CPUs'}</td>
+                        </tr>
+                    </table>
+            """
+
+            # Show vCPU details if available
+            if ldom.vcpus:
+                html += """
+                    <h5 style="margin-top: 20px;">Virtual CPU Details</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>VCPU ID</th>
+                            <th>Physical CPU</th>
+                            <th>Core ID</th>
+                            <th>Utilization</th>
+                            <th>Normalized</th>
+                            <th>Strand %</th>
+                        </tr>
+                """
+                for vcpu in ldom.vcpus:
+                    html += f"""
+                        <tr>
+                            <td>{vcpu.vid}</td>
+                            <td>{vcpu.pid}</td>
+                            <td>{vcpu.cid}</td>
+                            <td>{vcpu.util_pct:.1f}%</td>
+                            <td>{vcpu.norm_pct:.1f}%</td>
+                            <td>{vcpu.strand_pct:.0f}%</td>
+                        </tr>
+                    """
+                html += """
+                    </table>
+                """
+
+            # Show network devices
+            if ldom.network_devices:
+                html += """
+                    <h5 style="margin-top: 20px;">Network Devices</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Device Name</th>
+                            <th>Service Domain</th>
+                            <th>MAC Address</th>
+                            <th>VLAN (PVID|PVLAN|VIDs)</th>
+                        </tr>
+                """
+                for net in ldom.network_devices:
+                    vlan_info = f"{net.pvid}|{net.pvlan}|{net.vids}" if net.pvid else "N/A"
+                    html += f"""
+                        <tr>
+                            <td>{net.name}</td>
+                            <td>{net.service or 'N/A'}</td>
+                            <td>{net.mac_address or 'N/A'}</td>
+                            <td>{vlan_info}</td>
+                        </tr>
+                    """
+                html += """
+                    </table>
+                """
+
+            # Show disk devices
+            if ldom.disk_devices:
+                html += """
+                    <h5 style="margin-top: 20px;">Virtual Disks</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Device Name</th>
+                            <th>Volume</th>
+                            <th>Service Domain</th>
+                            <th>Device Path</th>
+                        </tr>
+                """
+                for disk in ldom.disk_devices:
+                    html += f"""
+                        <tr>
+                            <td>{disk.name}</td>
+                            <td>{disk.volume}</td>
+                            <td>{disk.server or 'N/A'}</td>
+                            <td style="font-size: 0.85em;">{disk.device or 'N/A'}</td>
+                        </tr>
+                    """
+                html += """
+                    </table>
+                """
+
+            # Show virtual switches (primary domain only)
+            if ldom.vswitches:
+                html += """
+                    <h5 style="margin-top: 20px;">Virtual Switches (Service Domain)</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Switch Name</th>
+                            <th>MAC Address</th>
+                            <th>Physical Device</th>
+                            <th>VLAN Config</th>
+                        </tr>
+                """
+                for vsw in ldom.vswitches:
+                    vlan_info = f"{vsw.dvid}|{vsw.pvid}|{vsw.vids}" if vsw.dvid else "N/A"
+                    html += f"""
+                        <tr>
+                            <td>{vsw.name}</td>
+                            <td>{vsw.mac_address or 'N/A'}</td>
+                            <td>{vsw.net_dev or 'N/A'}</td>
+                            <td>{vlan_info}</td>
+                        </tr>
+                    """
+                html += """
+                    </table>
+                """
+
+            # Show virtual disk services (primary domain only)
+            if ldom.vdisk_services:
+                html += """
+                    <h5 style="margin-top: 20px;">Virtual Disk Services (Service Domain)</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Volume Name</th>
+                            <th>Backend Device</th>
+                            <th>Options</th>
+                        </tr>
+                """
+                for vds in ldom.vdisk_services:
+                    html += f"""
+                        <tr>
+                            <td>{vds.volume_name}</td>
+                            <td style="font-size: 0.85em;">{vds.device or 'N/A'}</td>
+                            <td>{vds.options or '-'}</td>
+                        </tr>
+                    """
+                html += """
+                    </table>
+                """
+
+            # Show I/O devices (primary domain only)
+            if ldom.io_devices:
+                html += """
+                    <h5 style="margin-top: 20px;">I/O Devices</h5>
+                    <table class="data-table">
+                        <tr>
+                            <th>Device</th>
+                            <th>Pseudonym</th>
+                            <th>Options</th>
+                        </tr>
+                """
+                for io in ldom.io_devices:
+                    html += f"""
+                        <tr>
+                            <td>{io.device}</td>
+                            <td>{io.pseudonym or 'N/A'}</td>
+                            <td>{io.options or '-'}</td>
+                        </tr>
+                    """
+                html += """
+                    </table>
+                """
+
+            html += """
+                </div>
+            </div>
+            """
 
         html += """
             </div>
@@ -2187,9 +2753,9 @@ class HTMLReportGenerator:
         <div class="collapsible-section">
             <div class="collapsible-header" onclick="toggleCollapsible(this)">
                 <h3>Zones</h3>
-                <span class="collapsible-toggle">+</span>
+                <span class="collapsible-toggle">−</span>
             </div>
-            <div class="collapsible-content">
+            <div class="collapsible-content active">
                 <p style="margin-bottom: 20px; line-height: 1.6;">
                     Solaris Zones provide OS-level virtualization. Each zone is an isolated application environment with its own network, filesystem, and resource configuration.
                 </p>
@@ -2245,7 +2811,7 @@ class HTMLReportGenerator:
             return path  # Return original if not found
 
         for zone in self.report.zones:
-            status_color = "#28a745" if zone.status == "running" else "#6c757d" if zone.status == "configured" else "#ffc107"
+            status_color = "#000000"  # Black text for all zone statuses
 
             # Find zone path usage and create clickable link to specific filesystem
             zone_path_usage = find_fs_usage(zone.path)
@@ -2288,6 +2854,7 @@ class HTMLReportGenerator:
                     <table class="data-table" style="margin-bottom: 20px;">
                         <tr><th>Attribute</th><th>Value</th></tr>
                         <tr><td>Zone ID</td><td>{zone.zone_id or 'N/A'}</td></tr>
+                        <tr><td>Parent LDOM</td><td>{f'<a href="#ldom-{zone.parent_ldom}" style="color: #667eea; text-decoration: none;">{zone.parent_ldom}</a>' if zone.parent_ldom else 'N/A (Physical Server)'}</td></tr>
                         <tr><td>Status</td><td>{zone.status}</td></tr>
                         <tr><td>Zone Path</td><td>{zone_path_display}</td></tr>
                         <tr><td>Brand</td><td>{zone.brand}</td></tr>
@@ -2365,9 +2932,9 @@ class HTMLReportGenerator:
         <div class="collapsible-section">
             <div class="collapsible-header" onclick="toggleCollapsible(this)">
                 <h3>Veritas</h3>
-                <span class="collapsible-toggle">+</span>
+                <span class="collapsible-toggle">−</span>
             </div>
-            <div class="collapsible-content">
+            <div class="collapsible-content active">
         """
 
         if not has_vxvm:
@@ -2582,115 +3149,6 @@ class HTMLReportGenerator:
         """
         return html
 
-    def generate_vcs(self) -> str:
-        """Generate VCS sub-module with resource groups and dependencies"""
-        if not self.report.vcs_resource_groups:
-            return """
-            <div class="collapsible-section" style="margin-left: 20px;">
-                <div class="collapsible-header" onclick="toggleCollapsible(this)">
-                    <h4>Veritas Cluster Server (VCS)</h4>
-                    <span class="collapsible-toggle">+</span>
-                </div>
-                <div class="collapsible-content">
-                    <p>No VCS configuration found. VCS may not be installed or configured on this system.</p>
-                </div>
-            </div>
-            """
-
-        resource_groups = self.report.vcs_resource_groups
-
-        html = """
-        <div class="collapsible-section" style="margin-left: 20px;">
-            <div class="collapsible-header" onclick="toggleCollapsible(this)">
-                <h4>Veritas Cluster Server (VCS)</h4>
-                <span class="collapsible-toggle">+</span>
-            </div>
-            <div class="collapsible-content">
-                <p style="margin-bottom: 20px; line-height: 1.6;">
-                    VCS provides high-availability clustering capabilities. Resource groups contain individual resources
-                    (applications, filesystems, network addresses, etc.) that fail over together. Dependencies between
-                    resources ensure proper startup and shutdown order.
-                </p>
-        """
-
-        for rg in sorted(resource_groups, key=lambda x: x.name):
-            # Determine resource group health
-            rg_health = "good"
-            if rg.state not in ["ONLINE", "RUNNING"]:
-                rg_health = "warning"
-            for res in rg.resources:
-                if res.state not in ["ONLINE", "RUNNING"]:
-                    rg_health = "critical"
-
-            health_class = ""
-            if rg_health == "critical":
-                health_class = "fs-utilization-critical"
-            elif rg_health == "warning":
-                health_class = "fs-utilization-warning"
-
-            html += f"""
-            <div class="sub-collapsible {health_class}">
-                <div class="sub-collapsible-header" onclick="toggleSubCollapsible(this)">
-                    <span><strong>Resource Group: {rg.name}</strong> - {rg.state} on {rg.system or 'N/A'}</span>
-                    <span class="collapsible-toggle">+</span>
-                </div>
-                <div class="sub-collapsible-content">
-                    <table class="data-table" style="margin-bottom: 15px;">
-                        <tr><th>Attribute</th><th>Value</th></tr>
-                        <tr><td>Group Name</td><td>{rg.name}</td></tr>
-                        <tr><td>State</td><td>{rg.state}</td></tr>
-                        <tr><td>System</td><td>{rg.system or 'N/A'}</td></tr>
-                        <tr><td>Autostart</td><td>{rg.autostart or 'N/A'}</td></tr>
-                        <tr><td>Resources</td><td>{len(rg.resources)}</td></tr>
-                        <tr><td>Dependencies</td><td>{', '.join(rg.dependencies) if rg.dependencies else 'None'}</td></tr>
-                    </table>
-
-                    <div style="margin-top: 20px; padding: 15px; background: var(--card-bg); border-left: 3px solid var(--primary-color); border-radius: 4px;">
-                        <h6 style="margin: 0 0 15px 0; color: var(--primary-color);">Resource Group → Resources Hierarchy</h6>
-            """
-
-            # Resources
-            for res in sorted(rg.resources, key=lambda x: x.name):
-                res_state_color = "#28a745" if res.state in ["ONLINE", "RUNNING"] else "#ffc107" if res.state == "OFFLINE" else "#dc3545"
-
-                html += f"""
-                <div style="margin-left: 20px; margin-bottom: 15px; padding: 10px; background: var(--bg-color); border-radius: 4px;">
-                    <div style="font-weight: 600; margin-bottom: 8px;">
-                        <span style="color: var(--primary-color);">└─</span> Resource: {res.name}
-                        <span style="color: {res_state_color}; font-size: 0.9em;">({res.state})</span>
-                        <span style="color: var(--text-secondary); font-size: 0.9em;"> - Type: {res.type}</span>
-                    </div>
-                """
-
-                # Resource details
-                if res.dependencies or res.attributes:
-                    html += '<div style="margin-left: 40px; padding: 8px; background: var(--card-bg); border-left: 2px solid var(--border-color); font-size: 0.95em;">'
-
-                    if res.dependencies:
-                        html += f'<div style="margin-bottom: 5px;"><strong>Dependencies:</strong> {", ".join(res.dependencies)}</div>'
-
-                    if res.attributes:
-                        html += '<div><strong>Attributes:</strong><ul style="margin: 5px 0; padding-left: 20px;">'
-                        for key, value in sorted(res.attributes.items()):
-                            html += f'<li>{key}: {value}</li>'
-                        html += '</ul></div>'
-
-                    html += '</div>'
-
-                html += "</div>"  # Close resource div
-
-            html += """
-                    </div>
-                </div>
-            </div>
-            """  # Close resource group
-
-        html += """
-            </div>
-        </div>
-        """
-        return html
-
     def generate_performance_metrics(self) -> str:
         """Generate Performance Metrics module with comprehensive data"""
         perf = self.report.performance_metrics
@@ -2788,9 +3246,9 @@ class HTMLReportGenerator:
         <div class="collapsible-section">
             <div class="collapsible-header" onclick="toggleCollapsible(this)">
                 <h3>Security Analysis</h3>
-                <span class="collapsible-toggle">+</span>
+                <span class="collapsible-toggle">−</span>
             </div>
-            <div class="collapsible-content">
+            <div class="collapsible-content active">
         """
 
         if not self.report.security_events:
@@ -2838,10 +3296,8 @@ class HTMLReportGenerator:
                     </div>
                     <div class="sub-collapsible-content">
                 """
-                for event in failed_logins[:20]:  # Show up to 20
+                for event in failed_logins:
                     html += f'<div class="error-log">[{event.timestamp}] {event.message}</div>'
-                if len(failed_logins) > 20:
-                    html += f"<p><em>...and {len(failed_logins) - 20} more events</em></p>"
                 html += """
                     </div>
                 </div>
@@ -2856,10 +3312,8 @@ class HTMLReportGenerator:
                     </div>
                     <div class="sub-collapsible-content">
                 """
-                for event in security_violations[:20]:
+                for event in security_violations:
                     html += f'<div class="error-log">{event.message}</div>'
-                if len(security_violations) > 20:
-                    html += f"<p><em>...and {len(security_violations) - 20} more events</em></p>"
                 html += """
                     </div>
                 </div>
@@ -2874,10 +3328,8 @@ class HTMLReportGenerator:
                     </div>
                     <div class="sub-collapsible-content">
                 """
-                for event in audit_events[:20]:
+                for event in audit_events:
                     html += f'<div class="error-log">{event.message}</div>'
-                if len(audit_events) > 20:
-                    html += f"<p><em>...and {len(audit_events) - 20} more events</em></p>"
                 html += """
                     </div>
                 </div>
@@ -2895,9 +3347,9 @@ class HTMLReportGenerator:
         <div class="collapsible-section">
             <div class="collapsible-header" onclick="toggleCollapsible(this)">
                 <h3>Log Analysis</h3>
-                <span class="collapsible-toggle">+</span>
+                <span class="collapsible-toggle">−</span>
             </div>
-            <div class="collapsible-content">
+            <div class="collapsible-content active">
         """
 
         # Use the existing disk events from the report
@@ -2980,9 +3432,9 @@ class HTMLReportGenerator:
         <div class="collapsible-section">
             <div class="collapsible-header" onclick="toggleCollapsible(this)">
                 <h3>Software Configuration</h3>
-                <span class="collapsible-toggle">+</span>
+                <span class="collapsible-toggle">−</span>
             </div>
-            <div class="collapsible-content">
+            <div class="collapsible-content active">
         """
 
         if not self.report.packages:
@@ -3142,8 +3594,9 @@ class HTMLReportGenerator:
             {"id": "storage-mapping", "name": "Storage Mapping", "method": self.generate_storage_mapping},
             {"id": "filesystem-status", "name": "Filesystem Status", "method": self.generate_filesystem_status},
             {"id": "network-config", "name": "Network Configuration", "method": self.generate_network_configuration},
+            {"id": "ldoms", "name": "LDOMs", "method": self.generate_ldoms},
             {"id": "zones", "name": "Zones", "method": self.generate_zones},
-            {"id": "veritas", "name": "Veritas (VxVM/VCS)", "method": self.generate_veritas},
+            {"id": "veritas", "name": "Veritas (VxVM)", "method": self.generate_veritas},
             {"id": "performance", "name": "Performance Metrics", "method": self.generate_performance_metrics},
             {"id": "security", "name": "Security Analysis", "method": self.generate_security_analysis},
             {"id": "log-analysis", "name": "Log Analysis", "method": self.generate_log_analysis},
@@ -3389,6 +3842,12 @@ class HTMLReportGenerator:
                     const moduleContent = document.getElementById('module-' + moduleName);
                     if (moduleContent) {{
                         moduleContent.style.display = 'block';
+
+                        // Scroll content pane to top when switching modules
+                        const contentPane = document.querySelector('.content-pane');
+                        if (contentPane) {{
+                            contentPane.scrollTop = 0;
+                        }}
 
                         // Auto-expand sections based on module type
                         const fullyExpandModules = ['executive-summary', 'recommendations', 'system-info', 'performance'];

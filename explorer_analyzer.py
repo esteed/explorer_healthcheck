@@ -122,29 +122,6 @@ class VxVMDiskGroup:
 
 
 @dataclass
-class VCSResource:
-    """Veritas Cluster Server resource"""
-    name: str
-    type: str = ""
-    group: str = ""
-    state: str = ""  # ONLINE, OFFLINE
-    system: str = ""  # System where resource is running
-    dependencies: List[str] = field(default_factory=list)
-    attributes: Dict[str, str] = field(default_factory=dict)
-
-
-@dataclass
-class VCSResourceGroup:
-    """Veritas Cluster Server resource group"""
-    name: str
-    system: str = ""  # System where group is running
-    state: str = ""  # ONLINE, OFFLINE, PARTIAL
-    autostart: str = ""
-    resources: List['VCSResource'] = field(default_factory=list)
-    dependencies: List[str] = field(default_factory=list)  # Other groups this depends on
-
-
-@dataclass
 class HBALinkError:
     """FC HBA link error statistics"""
     device_path: str
@@ -294,6 +271,8 @@ class SANLun:
     ssd_instance: str = ""  # ssd instance number (e.g., "ssd1613")
     paths: List[FCPath] = field(default_factory=list)  # All OS paths to this physical LUN
     os_devices: List[str] = field(default_factory=list)  # All OS device names (c1t..d0, c2t..d0, etc.)
+    total_path_count: int = 0  # Total path count from mpathadm
+    operational_path_count: int = 0  # Operational path count from mpathadm
 
 
 @dataclass
@@ -311,6 +290,46 @@ class LocalDisk:
     is_hardware_raid: bool = False  # True if this is a hardware RAID volume
     raid_type: str = ""  # e.g., "Hardware RAID (LSILOGIC)", "SVM", "ZFS", "Unknown"
     paths: List[str] = field(default_factory=list)  # Device paths (usually 1-2 for local)
+
+
+@dataclass
+class ZPoolDevice:
+    """ZFS pool device (vdev)"""
+    name: str  # Device name (e.g., c0t5002538B03143CF0d0 or mirror-0)
+    type: str = ""  # disk, mirror, raidz, raidz2, spare, log, cache
+    state: str = ""  # ONLINE, DEGRADED, FAULTED, OFFLINE
+    read_errors: int = 0
+    write_errors: int = 0
+    cksum_errors: int = 0
+    devices: List[str] = field(default_factory=list)  # Child devices for mirror/raidz
+
+
+@dataclass
+class ZPool:
+    """ZFS storage pool"""
+    name: str
+    pool_id: str = ""
+    state: str = ""  # ONLINE, DEGRADED, FAULTED
+    health: str = ""  # ONLINE, DEGRADED, FAULTED, UNAVAIL
+    scan_status: str = ""  # Last scrub/resilver status
+    size_gb: float = 0.0  # Total pool size
+    allocated_gb: float = 0.0  # Used space
+    free_gb: float = 0.0  # Free space
+    capacity_pct: float = 0.0  # Percentage used
+    errors: str = ""  # Error message if any
+    devices: List[ZPoolDevice] = field(default_factory=list)  # Pool vdevs
+
+
+@dataclass
+class ZFSDataset:
+    """ZFS dataset (filesystem or volume)"""
+    name: str  # Full dataset name (e.g., rpool/ROOT/11.4.55.138.3)
+    pool_name: str = ""  # Parent pool name (e.g., rpool)
+    used_gb: float = 0.0  # Space used by this dataset
+    available_gb: float = 0.0  # Space available
+    referenced_gb: float = 0.0  # Space referenced by this dataset
+    mountpoint: str = ""  # Mount point (or "none" or "-")
+    is_filesystem: bool = True  # True for filesystem, False for volume
 
 
 @dataclass
@@ -337,6 +356,139 @@ class StorageTopology:
     local_disks: List[LocalDisk] = field(default_factory=list)  # Local (non-SAN) disks
     hba_ports: List[HBAPort] = field(default_factory=list)  # HBA ports
     vxvm_os_device_map: Dict[str, str] = field(default_factory=dict)  # da_name -> os_device (without slice)
+    zpools: List[ZPool] = field(default_factory=list)  # ZFS pools
+    zfs_datasets: List[ZFSDataset] = field(default_factory=list)  # ZFS datasets/filesystems
+
+
+@dataclass
+class LDOMVCpu:
+    """LDOM Virtual CPU"""
+    vid: int  # Virtual CPU ID
+    pid: int  # Physical CPU ID
+    cid: int  # Core ID
+    util_pct: float = 0.0  # Utilization percentage
+    norm_pct: float = 0.0  # Normalized utilization
+    strand_pct: float = 0.0  # Strand percentage
+
+
+@dataclass
+class LDOMCore:
+    """LDOM Core allocation"""
+    cid: int  # Core ID
+    cpuset: List[int] = field(default_factory=list)  # Physical CPU IDs in this core
+
+
+@dataclass
+class LDOMMemory:
+    """LDOM Memory allocation"""
+    ra: str = ""  # Real address
+    pa: str = ""  # Physical address
+    size_gb: float = 0.0  # Size in GB
+
+
+@dataclass
+class LDOMNetwork:
+    """LDOM Network device"""
+    name: str
+    service: str = ""  # Service domain
+    mac_address: str = ""
+    pvid: str = ""  # Primary VLAN ID
+    pvlan: str = ""
+    vids: str = ""
+
+
+@dataclass
+class LDOMDisk:
+    """LDOM Virtual Disk"""
+    name: str
+    volume: str = ""  # Volume name
+    timeout: str = ""
+    device_id: str = ""
+    device: str = ""
+    server: str = ""  # Service domain
+    mpgroup: str = ""
+
+
+@dataclass
+class LDOMIODevice:
+    """LDOM I/O Device"""
+    device: str
+    pseudonym: str = ""
+    options: str = ""
+
+
+@dataclass
+class LDOMVSwitch:
+    """LDOM Virtual Switch (in primary domain)"""
+    name: str
+    mac_address: str = ""
+    net_dev: str = ""  # Physical network device (e.g., aggr0)
+    dvid: str = ""
+    pvid: str = ""
+    vids: str = ""
+
+
+@dataclass
+class LDOMVDiskService:
+    """LDOM Virtual Disk Service entry (in primary domain)"""
+    volume_name: str
+    options: str = ""
+    mpgroup: str = ""
+    device: str = ""  # Backend device path
+
+
+@dataclass
+class LDOM:
+    """Logical Domain (LDOM) configuration"""
+    name: str
+    state: str = ""  # active, inactive, bound
+    flags: str = ""  # -n-cv-, etc.
+    cons: str = ""  # Console type (UART, port number)
+    vcpu_count: int = 0  # Number of virtual CPUs
+    memory_str: str = ""  # Memory as string (e.g., "32G")
+    memory_gb: float = 0.0  # Memory in GB
+    util_pct: float = 0.0  # Utilization percentage
+    norm_pct: float = 0.0  # Normalized utilization
+    uptime: str = ""  # Uptime string
+
+    # Extended attributes
+    softstate: str = ""  # e.g., "Solaris running"
+    uuid: str = ""
+    mac_address: str = ""  # Primary MAC
+    hostid: str = ""
+
+    # Control settings
+    failure_policy: str = ""
+    extended_mapin_space: str = ""
+    cpu_arch: str = ""
+    shutdown_group: str = ""
+    boot_policy: str = ""
+
+    # Dependency
+    master: str = ""  # Master domain (empty for primary)
+
+    # Resources
+    cores: List[LDOMCore] = field(default_factory=list)
+    vcpus: List[LDOMVCpu] = field(default_factory=list)
+    memory_blocks: List[LDOMMemory] = field(default_factory=list)
+
+    # Devices
+    io_devices: List[LDOMIODevice] = field(default_factory=list)
+    network_devices: List[LDOMNetwork] = field(default_factory=list)
+    disk_devices: List[LDOMDisk] = field(default_factory=list)
+
+    # Virtual services (for primary domain)
+    vswitches: List[LDOMVSwitch] = field(default_factory=list)
+    vdisk_services: List[LDOMVDiskService] = field(default_factory=list)
+
+    # Console
+    vcons_name: str = ""
+    vcons_service: str = ""
+    vcons_port: str = ""
+    vcons_logging: str = ""
+
+    # Helper to identify primary domain
+    is_primary: bool = False
 
 
 @dataclass
@@ -366,6 +518,7 @@ class Zone:
     ip_type: str = "shared"
     autoboot: str = "false"
     pool: str = ""
+    parent_ldom: str = ""  # Name of parent LDOM (empty if running on physical host)
     filesystems: List[ZoneFilesystem] = field(default_factory=list)
     networks: List[ZoneNetwork] = field(default_factory=list)
     ip_addresses: List[str] = field(default_factory=list)
@@ -383,7 +536,8 @@ class NetworkInterface:
     speed: str = ""
     duplex: str = ""
     mtu: str = ""
-    ip_address: str = ""
+    ip_address: str = ""  # IPv4 address
+    ipv6_address: str = ""  # IPv6 address
     mac_address: str = ""
     netmask: str = ""
     zone: str = ""  # Zone name if interface is attached to a zone
@@ -457,11 +611,11 @@ class HealthReport:
     disk_analyses: List[DiskAnalysis] = field(default_factory=list)
     storage_topology: Optional[StorageTopology] = None
     network_interfaces: List[NetworkInterface] = field(default_factory=list)
+    ldoms: List[LDOM] = field(default_factory=list)
     zones: List[Zone] = field(default_factory=list)
     performance_metrics: Optional[PerformanceMetrics] = None
     security_events: List[SecurityEvent] = field(default_factory=list)
     packages: List[Package] = field(default_factory=list)
-    vcs_resource_groups: List[VCSResourceGroup] = field(default_factory=list)
     analysis_date: datetime = field(default_factory=datetime.now)
     bundle_path: str = ""
 
@@ -672,9 +826,11 @@ class ExplorerParser:
             if prtdiag_path.exists():
                 try:
                     with open(prtdiag_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        first_line = f.readline().strip()
+                        prtdiag_content = f.read()
+                        lines = prtdiag_content.split('\n')
 
                         # Extract hardware model from first line
+                        first_line = lines[0].strip() if lines else ""
                         # Format: "System Configuration:  Sun Microsystems  sun4u SPARC Enterprise M5000 Server"
                         # Format: "System Configuration:  Oracle Corporation  sun4v Sun Netra T5220"
                         if first_line.startswith('System Configuration:'):
@@ -696,10 +852,26 @@ class ExplorerParser:
                                 if arch_idx >= 0 and arch_idx + 1 < len(parts):
                                     # Everything after the architecture is the hardware model
                                     info.hardware_model = ' '.join(parts[arch_idx + 1:])
-                                    break
+
+                        # Extract chassis serial number if not already found
+                        if not info.serial_number:
+                            for line in lines:
+                                # Look for chassis serial number patterns
+                                # Format: "Chassis Serial Number: 0123456789"
+                                # Format: "System Serial#: ABCD1234"
+                                if 'chassis serial' in line.lower() or 'system serial' in line.lower():
+                                    # Try to extract the serial number
+                                    match = re.search(r'serial\s*(?:number|#)?:\s*(\S+)', line, re.IGNORECASE)
+                                    if match:
+                                        info.serial_number = match.group(1).strip()
+                                        break
+
+                    # If we found what we need, break out of the loop
+                    if info.hardware_model and info.serial_number:
+                        break
 
                 except Exception:
-                    pass  # Hardware model extraction is optional
+                    pass  # Hardware model and serial extraction is optional
 
         return info
 
@@ -911,21 +1083,6 @@ class ExplorerParser:
             disk_groups.append(current_dg)
 
         return disk_groups
-
-    def parse_vcs_resource_groups(self) -> List[VCSResourceGroup]:
-        """Parse VCS resource groups and resources"""
-        resource_groups = []
-
-        # VCS configuration is typically in /etc/VRTSvcs/conf/config/main.cf
-        # For now, return empty list if file doesn't exist
-        vcs_config_file = self.bundle_path / "etc" / "VRTSvcs" / "conf" / "config" / "main.cf"
-        if not vcs_config_file.exists():
-            return resource_groups
-
-        # TODO: Implement VCS parsing when test data is available
-        # VCS main.cf uses a custom syntax with "group" and "resource" blocks
-
-        return resource_groups
 
     def parse_hba_link_errors(self) -> List[HBALinkError]:
         """Parse FC HBA link error statistics"""
@@ -1502,13 +1659,19 @@ class ExplorerParser:
         # Parse VxVM OS device mapping (da_name -> os_device without slice)
         vxvm_os_device_map = self.parse_vxvm_os_device_map()
 
+        # Parse ZFS pools and datasets
+        zpools = self.parse_zpools()
+        zfs_datasets = self.parse_zfs_datasets()
+
         topology = StorageTopology(
             filesystems=filesystems,
             svm_devices=svm_devices,
             svm_replicas=svm_replicas,
             vxvm_disk_groups=vxvm_disk_groups,
             filesystem_usage=filesystem_usage,
-            vxvm_os_device_map=vxvm_os_device_map
+            vxvm_os_device_map=vxvm_os_device_map,
+            zpools=zpools,
+            zfs_datasets=zfs_datasets
         )
 
         # Store the SVM->FS mapping as a helper attribute (not in dataclass)
@@ -1720,8 +1883,8 @@ class ExplorerParser:
                     if next_line.startswith('zone '):
                         current_iface.zone = next_line.split()[1]
 
-                    # Check for inet line
-                    elif next_line.startswith('inet '):
+                    # Check for inet line (IPv4)
+                    elif next_line.startswith('inet ') and not next_line.startswith('inet6'):
                         parts = next_line.split()
                         if len(parts) >= 2:
                             current_iface.ip_address = parts[1]
@@ -1730,6 +1893,12 @@ class ExplorerParser:
                             idx = parts.index('netmask')
                             if idx + 1 < len(parts):
                                 current_iface.netmask = parts[idx + 1]
+
+                    # Check for inet6 line (IPv6)
+                    elif next_line.startswith('inet6 '):
+                        parts = next_line.split()
+                        if len(parts) >= 2:
+                            current_iface.ipv6_address = parts[1]
 
                     # Check for ether line
                     elif next_line.startswith('ether '):
@@ -1745,6 +1914,36 @@ class ExplorerParser:
 
             i += 1
 
+        # Merge IPv4 and IPv6 entries for the same interface
+        merged_interfaces = {}
+        for iface in interfaces:
+            if iface.name in merged_interfaces:
+                # Merge this interface with the existing one
+                existing = merged_interfaces[iface.name]
+                # Merge IPv4 address
+                if iface.ip_address and not existing.ip_address:
+                    existing.ip_address = iface.ip_address
+                # Merge IPv6 address
+                if iface.ipv6_address and not existing.ipv6_address:
+                    existing.ipv6_address = iface.ipv6_address
+                # Merge netmask
+                if iface.netmask and not existing.netmask:
+                    existing.netmask = iface.netmask
+                # Merge MAC address
+                if iface.mac_address and not existing.mac_address:
+                    existing.mac_address = iface.mac_address
+                # Merge zone
+                if iface.zone and not existing.zone:
+                    existing.zone = iface.zone
+                # Keep status as "up" if either entry shows up
+                if iface.status == "up":
+                    existing.status = "up"
+            else:
+                # First time seeing this interface
+                merged_interfaces[iface.name] = iface
+
+        interfaces = list(merged_interfaces.values())
+
         # Parse aggregation configuration from dladm files
         self._enrich_aggregations(interfaces)
 
@@ -1757,47 +1956,42 @@ class ExplorerParser:
         if not aggr_file.exists():
             return
 
-        # Map of aggregation key to list of slave interfaces
-        aggr_slaves = {}  # key -> [slave1, slave2, ...]
+        # Map of aggregation name to list of slave interfaces
+        aggr_slaves = {}  # aggr_name -> [slave1, slave2, ...]
 
         try:
             with open(aggr_file, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
+                lines = f.readlines()
 
             # Parse the output - format:
-            # key: 1 (0x0001)	policy: L4	address: 0:1b:21:a2:d2:6b (auto)
-            #         LACP mode: off	LACP timer: short
-            #     device    activity timeout aggregatable sync  coll dist defaulted expired
-            #     e1000g1   passive  short   yes          no    no   no   no        no
-            # key: 2 (0x0002)	policy: L4	address: 0:1b:21:a2:d2:6a (auto)
-            #         LACP mode: active	LACP timer: short
-            #     device    activity timeout aggregatable sync  coll dist defaulted expired
-            #     e1000g0   active   short   yes          yes   yes  yes  no        no
-            #     e1000g2   active   short   yes          yes   yes  yes  no        no
+            # LINK                PORT         AGGREGATABLE SYNC COLL DIST DEFAULTED EXPIRED
+            # aggr0               net4         yes          yes  yes  yes  no        no
+            # --                  net10        yes          yes  yes  yes  no        no
+            # aggr1               net5         yes          yes  yes  yes  no        no
+            # --                  net11        yes          yes  yes  yes  no        no
 
-            lines = content.split('\n')
-            current_key = None
+            current_aggr = None
             for line in lines:
                 line = line.strip()
-                # Check for key line
-                if line.startswith('key:'):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        try:
-                            current_key = int(parts[1])
-                            aggr_slaves[current_key] = []
-                        except ValueError:
-                            pass
-                # Check for device line (slave interface)
-                elif current_key is not None and line and not line.startswith('LACP') and 'activity' not in line:
-                    # Device lines start with interface name followed by status fields
-                    parts = line.split()
-                    if parts and not parts[0] in ['device', 'LACP']:
-                        # First part should be the interface name (e.g., e1000g0, e1000g1)
-                        device = parts[0]
-                        # Verify it looks like an interface name
-                        if any(c.isdigit() for c in device) and not device.startswith('key'):
-                            aggr_slaves[current_key].append(device)
+                if not line or line.startswith('LINK'):
+                    continue
+
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+
+                link_name = parts[0]
+                port_name = parts[1]
+
+                # If link name is not "--", it's a new aggregation
+                if link_name != '--':
+                    current_aggr = link_name
+                    if current_aggr not in aggr_slaves:
+                        aggr_slaves[current_aggr] = []
+                    aggr_slaves[current_aggr].append(port_name)
+                # If link name is "--", it's a continuation of the current aggregation
+                elif current_aggr is not None:
+                    aggr_slaves[current_aggr].append(port_name)
 
         except Exception as e:
             print(f"Warning: Could not parse aggregation configuration: {e}")
@@ -1831,13 +2025,13 @@ class ExplorerParser:
             if iface.type == "aggregation":
                 # Get base aggregation name (without VLAN suffix)
                 base_name = iface.name
-                # For VLAN interfaces like aggr92002, the base is still the interface name
-                # but we need to check if it's in aggr_keys or if we need to extract base
-                if base_name in aggr_keys:
-                    key = aggr_keys[base_name]
-                    iface.aggregation_key = key
-                    if key in aggr_slaves:
-                        iface.slave_interfaces = aggr_slaves[key]
+
+                # First, try direct match
+                if base_name in aggr_slaves:
+                    iface.slave_interfaces = aggr_slaves[base_name]
+                    # Also try to get aggregation key from dladm show-link
+                    if base_name in aggr_keys:
+                        iface.aggregation_key = aggr_keys[base_name]
                 else:
                     # Check if this might be a VLAN on an aggregation
                     # Format: aggr<number><vlan_id> where base is aggr<number>
@@ -2061,24 +2255,350 @@ class ExplorerParser:
                         current_pkg.status = line.split(':', 1)[1].strip()
                     elif line.startswith('DESC:'):
                         current_pkg.description = line.split(':', 1)[1].strip()
-                    elif 'installed pathnames' in line:
-                        # Line format: "FILES:     1218 installed pathnames"
-                        # After split: ['FILES:', '1218', 'installed', 'pathnames']
+                    elif 'installed pathnames' in line.lower() or 'installed pathname' in line.lower():
+                        # Line format variations:
+                        # "FILES:     1218 installed pathnames"
+                        # "   FILES:        1218 installed pathname"
+                        # "1218 installed pathnames"
                         parts = line.split()
-                        if len(parts) >= 2 and parts[1].isdigit():
-                            current_pkg.files_count = parts[1]
-                    elif 'blocks used' in line:
-                        # Line format: "195176 blocks used (approx)"
-                        # After split: ['195176', 'blocks', 'used', '(approx)']
+                        # Find the number before "installed"
+                        for i, part in enumerate(parts):
+                            if part.isdigit() and i + 1 < len(parts) and 'installed' in parts[i + 1].lower():
+                                current_pkg.files_count = part
+                                break
+                        # If not found, try the second element (after FILES:)
+                        if not current_pkg.files_count and len(parts) >= 2:
+                            if parts[0].startswith('FILES:') and parts[1].isdigit():
+                                current_pkg.files_count = parts[1]
+                            elif parts[1].isdigit():
+                                current_pkg.files_count = parts[1]
+                    elif 'blocks used' in line.lower() or 'block used' in line.lower():
+                        # Line format variations:
+                        # "195176 blocks used (approx)"
+                        # "   BLOCKS:    195176"
+                        # "195176 block used (approx)"
                         parts = line.split()
+                        # First, try to find a number at the beginning
                         if len(parts) >= 1 and parts[0].isdigit():
                             current_pkg.blocks_used = parts[0]
+                        else:
+                            # Try to find number after "BLOCKS:" or similar
+                            for i, part in enumerate(parts):
+                                cleaned = part.rstrip(':')
+                                if cleaned.isdigit():
+                                    current_pkg.blocks_used = cleaned
+                                    break
 
         # Add last package
         if current_pkg:
             packages.append(current_pkg)
 
         return packages
+
+    def parse_ldoms(self) -> List[LDOM]:
+        """Parse LDOM configuration from ldm list -l output"""
+        ldoms = []
+
+        ldm_file = self.bundle_path / "ldom" / "ldm_list_-l.out"
+        if not ldm_file.exists():
+            return ldoms
+
+        try:
+            with open(ldm_file, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = f.readlines()
+
+            current_ldom = None
+            current_section = None
+            i = 0
+
+            while i < len(lines):
+                line = lines[i].strip()
+
+                # Check for LDOM start (separator line or header line)
+                if line.startswith('------') or (line.startswith('NAME') and 'STATE' in line and 'VCPU' in line):
+                    # Save previous LDOM
+                    if current_ldom and current_ldom.name:
+                        ldoms.append(current_ldom)
+                    current_ldom = None
+                    current_section = None
+                    i += 1
+                    continue
+
+                # Parse LDOM header line
+                if not current_ldom and line and not line.startswith('NAME'):
+                    parts = line.split()
+                    if len(parts) >= 6:
+                        # NAME STATE FLAGS CONS VCPU MEMORY UTIL NORM UPTIME
+                        ldom = LDOM(name=parts[0])
+                        ldom.state = parts[1] if len(parts) > 1 else ""
+                        ldom.flags = parts[2] if len(parts) > 2 else ""
+                        ldom.cons = parts[3] if len(parts) > 3 else ""
+
+                        # Parse VCPU count
+                        if len(parts) > 4:
+                            try:
+                                ldom.vcpu_count = int(parts[4])
+                            except ValueError:
+                                pass
+
+                        # Parse memory
+                        if len(parts) > 5:
+                            ldom.memory_str = parts[5]
+                            ldom.memory_gb = self._parse_size_to_gb(parts[5])
+
+                        # Parse utilization
+                        if len(parts) > 6 and '%' in parts[6]:
+                            try:
+                                ldom.util_pct = float(parts[6].rstrip('%'))
+                            except ValueError:
+                                pass
+
+                        # Parse normalized utilization
+                        if len(parts) > 7 and '%' in parts[7]:
+                            try:
+                                ldom.norm_pct = float(parts[7].rstrip('%'))
+                            except ValueError:
+                                pass
+
+                        # Parse uptime (rest of line)
+                        if len(parts) > 8:
+                            ldom.uptime = ' '.join(parts[8:])
+
+                        # Check if this is the primary domain
+                        ldom.is_primary = (ldom.name == 'primary')
+
+                        current_ldom = ldom
+                    i += 1
+                    continue
+
+                if not current_ldom:
+                    i += 1
+                    continue
+
+                # Parse section headers
+                if line in ['SOFTSTATE', 'UUID', 'MAC', 'HOSTID', 'CONTROL', 'DEPENDENCY',
+                           'CORE', 'VCPU', 'MEMORY', 'CONSTRAINT', 'VARIABLES', 'IO',
+                           'VCC', 'VSW', 'VDS', 'NETWORK', 'DISK', 'VCONS']:
+                    current_section = line
+                    i += 1
+                    continue
+
+                # Parse section content
+                if current_section == 'SOFTSTATE' and line:
+                    current_ldom.softstate = line
+
+                elif current_section == 'UUID' and line:
+                    current_ldom.uuid = line
+
+                elif current_section == 'MAC' and line:
+                    current_ldom.mac_address = line
+
+                elif current_section == 'HOSTID' and line:
+                    current_ldom.hostid = line
+
+                elif current_section == 'CONTROL' and '=' in line:
+                    key, value = line.split('=', 1)
+                    if key == 'failure-policy':
+                        current_ldom.failure_policy = value
+                    elif key == 'extended-mapin-space':
+                        current_ldom.extended_mapin_space = value
+                    elif key == 'cpu-arch':
+                        current_ldom.cpu_arch = value
+                    elif key == 'shutdown-group':
+                        current_ldom.shutdown_group = value
+                    elif key == 'boot-policy':
+                        current_ldom.boot_policy = value
+
+                elif current_section == 'DEPENDENCY' and '=' in line:
+                    if line.startswith('master='):
+                        current_ldom.master = line.split('=', 1)[1].strip()
+
+                elif current_section == 'CORE' and line and not line.startswith('CID'):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        try:
+                            cid = int(parts[0])
+                            # Parse cpuset like "(0, 1, 2, 3, 4, 5, 6, 7)"
+                            cpuset_str = ' '.join(parts[1:])
+                            cpuset = []
+                            if '(' in cpuset_str and ')' in cpuset_str:
+                                cpuset_str = cpuset_str.strip('()')
+                                cpuset = [int(x.strip()) for x in cpuset_str.split(',')]
+                            current_ldom.cores.append(LDOMCore(cid=cid, cpuset=cpuset))
+                        except ValueError:
+                            pass
+
+                elif current_section == 'VCPU' and line and not line.startswith('VID'):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        try:
+                            vid = int(parts[0])
+                            pid = int(parts[1])
+                            cid = int(parts[2])
+                            util = float(parts[3].rstrip('%')) if len(parts) > 3 and '%' in parts[3] else 0.0
+                            norm = float(parts[4].rstrip('%')) if len(parts) > 4 and '%' in parts[4] else 0.0
+                            strand = float(parts[5].rstrip('%')) if len(parts) > 5 and '%' in parts[5] else 0.0
+                            current_ldom.vcpus.append(LDOMVCpu(vid=vid, pid=pid, cid=cid, util_pct=util, norm_pct=norm, strand_pct=strand))
+                        except ValueError:
+                            pass
+
+                elif current_section == 'MEMORY' and line and not line.startswith('RA'):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        mem = LDOMMemory(ra=parts[0], pa=parts[1])
+                        mem.size_gb = self._parse_size_to_gb(parts[2])
+                        current_ldom.memory_blocks.append(mem)
+
+                elif current_section == 'IO' and line and not line.startswith('DEVICE'):
+                    parts = line.split()
+                    if parts:
+                        device = LDOMIODevice(device=parts[0])
+                        device.pseudonym = parts[1] if len(parts) > 1 else ""
+                        device.options = parts[2] if len(parts) > 2 else ""
+                        current_ldom.io_devices.append(device)
+
+                elif current_section == 'VSW' and line and not line.startswith('NAME') and not line.startswith('----'):
+                    parts = line.split()
+                    if parts:
+                        vsw = LDOMVSwitch(name=parts[0])
+                        vsw.mac_address = parts[1] if len(parts) > 1 else ""
+                        vsw.net_dev = parts[2] if len(parts) > 2 else ""
+                        if len(parts) > 3 and '|' in parts[3]:
+                            vlan_parts = parts[3].split('|')
+                            vsw.dvid = vlan_parts[0] if len(vlan_parts) > 0 else ""
+                            vsw.pvid = vlan_parts[1] if len(vlan_parts) > 1 else ""
+                            vsw.vids = vlan_parts[2] if len(vlan_parts) > 2 else ""
+                        current_ldom.vswitches.append(vsw)
+
+                elif current_section == 'VDS' and line and not line.startswith('NAME'):
+                    # VDS lines can be indented (continuation) or new volume
+                    if line and not line[0].isspace():
+                        # New volume entry
+                        parts = line.split()
+                        if parts:
+                            vds = LDOMVDiskService(volume_name=parts[0])
+                            vds.options = parts[1] if len(parts) > 1 else ""
+                            vds.mpgroup = parts[2] if len(parts) > 2 else ""
+                            vds.device = parts[3] if len(parts) > 3 else ""
+                            current_ldom.vdisk_services.append(vds)
+                    else:
+                        # Continuation - this is the device path
+                        if current_ldom.vdisk_services:
+                            current_ldom.vdisk_services[-1].device = line.strip()
+
+                elif current_section == 'NETWORK' and line and not line.startswith('NAME') and not line.startswith('----'):
+                    parts = line.split()
+                    if parts:
+                        net = LDOMNetwork(name=parts[0])
+                        net.service = parts[1] if len(parts) > 1 else ""
+                        net.mac_address = parts[2] if len(parts) > 2 else ""
+                        if len(parts) > 3 and '|' in parts[3]:
+                            vlan_parts = parts[3].split('|')
+                            net.pvid = vlan_parts[0] if len(vlan_parts) > 0 else ""
+                            net.pvlan = vlan_parts[1] if len(vlan_parts) > 1 else ""
+                            net.vids = vlan_parts[2] if len(vlan_parts) > 2 else ""
+                        current_ldom.network_devices.append(net)
+
+                elif current_section == 'DISK' and line and not line.startswith('NAME'):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        disk = LDOMDisk(name=parts[0], volume=parts[1])
+                        disk.timeout = parts[2] if len(parts) > 2 else ""
+                        disk.device_id = parts[3] if len(parts) > 3 else ""
+                        disk.device = parts[4] if len(parts) > 4 else ""
+                        disk.server = parts[5] if len(parts) > 5 else ""
+                        disk.mpgroup = parts[6] if len(parts) > 6 else ""
+                        current_ldom.disk_devices.append(disk)
+
+                elif current_section == 'VCONS' and line and not line.startswith('NAME'):
+                    parts = line.split()
+                    if len(parts) >= 1:
+                        current_ldom.vcons_name = parts[0] if parts[0] != 'UART' else ""
+                        current_ldom.vcons_service = parts[1] if len(parts) > 1 and parts[1] != 'UART' else ""
+                        current_ldom.vcons_port = parts[2] if len(parts) > 2 else ""
+                        current_ldom.vcons_logging = parts[3] if len(parts) > 3 else ""
+
+                i += 1
+
+            # Add last LDOM
+            if current_ldom and current_ldom.name:
+                ldoms.append(current_ldom)
+
+        except Exception as e:
+            pass  # Return what we have so far
+
+        return ldoms
+
+    def calculate_ldom_total_resources(self, ldoms: List[LDOM], system_info: SystemInfo) -> dict:
+        """
+        Calculate total system resources across all LDOMs.
+
+        When running in a control domain (primary LDOM), the OS-reported resources
+        (CPUs from psrinfo, memory from prtconf, storage from df) only reflect what's
+        allocated to the control domain itself, NOT the total physical resources.
+
+        Resources allocated to guest domains are not visible at the OS level in the
+        control domain. To get accurate total system resources, we need to sum up
+        allocations across all LDOMs.
+
+        Args:
+            ldoms: List of all LDOMs configured on the system
+            system_info: System info from OS commands (reflects control domain only)
+
+        Returns:
+            Dictionary with total resource calculations:
+            {
+                'total_vcpus': Total vCPUs across all LDOMs,
+                'total_memory_gb': Total memory across all LDOMs,
+                'control_domain_vcpus': vCPUs allocated to control domain,
+                'control_domain_memory_gb': Memory allocated to control domain,
+                'guest_domain_vcpus': vCPUs allocated to guest domains,
+                'guest_domain_memory_gb': Memory allocated to guest domains,
+                'is_control_domain': True if running on primary/control domain,
+                'ldom_count': Total number of LDOMs,
+                'note': Explanatory note about resource allocation
+            }
+        """
+        if not ldoms:
+            return {
+                'total_vcpus': system_info.num_cpus,
+                'total_memory_gb': 0,
+                'control_domain_vcpus': 0,
+                'control_domain_memory_gb': 0,
+                'guest_domain_vcpus': 0,
+                'guest_domain_memory_gb': 0,
+                'is_control_domain': False,
+                'ldom_count': 0,
+                'note': 'No LDOM configuration detected - using OS-reported values'
+            }
+
+        # Find primary domain
+        primary_ldom = next((ldom for ldom in ldoms if ldom.is_primary), None)
+
+        # Calculate totals across all LDOMs
+        total_vcpus = sum(ldom.vcpu_count for ldom in ldoms)
+        total_memory_gb = sum(ldom.memory_gb for ldom in ldoms)
+
+        # Calculate guest domain totals
+        guest_ldoms = [ldom for ldom in ldoms if not ldom.is_primary]
+        guest_vcpus = sum(ldom.vcpu_count for ldom in guest_ldoms)
+        guest_memory_gb = sum(ldom.memory_gb for ldom in guest_ldoms)
+
+        # Control domain values
+        control_vcpus = primary_ldom.vcpu_count if primary_ldom else 0
+        control_memory_gb = primary_ldom.memory_gb if primary_ldom else 0
+
+        return {
+            'total_vcpus': total_vcpus,
+            'total_memory_gb': total_memory_gb,
+            'control_domain_vcpus': control_vcpus,
+            'control_domain_memory_gb': control_memory_gb,
+            'guest_domain_vcpus': guest_vcpus,
+            'guest_domain_memory_gb': guest_memory_gb,
+            'is_control_domain': primary_ldom is not None,
+            'ldom_count': len(ldoms),
+            'note': f'LDOM system detected: {total_vcpus} total vCPUs and {total_memory_gb:.1f}GB total memory across {len(ldoms)} domain(s). OS-reported values ({system_info.num_cpus} CPUs) reflect control domain only.'
+        }
 
     def parse_zones(self) -> List[Zone]:
         """Parse Solaris zone configuration"""
@@ -2401,6 +2921,150 @@ class ExplorerParser:
 
         return ports
 
+    def parse_solaris_multipath(self) -> Dict[str, SANLun]:
+        """Parse Solaris native multipathing (mpathadm) output"""
+        physical_luns = {}
+        mpathadm_dir = self.bundle_path / "disks" / "mpathadm"
+
+        if not mpathadm_dir.exists():
+            return physical_luns
+
+        # Parse mpathadm list LU output
+        list_lu_file = mpathadm_dir / "mpathadm_list_LU.out"
+        if not list_lu_file.exists():
+            return physical_luns
+
+        try:
+            with open(list_lu_file, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = f.readlines()
+
+            # Parse each logical unit
+            # Format is typically:
+            #     /dev/rdsk/c4t600144F0B52C35000000528CC5F0001d0s2
+            #         Total Path Count: 4
+            #         Operational Path Count: 4
+            i = 0
+            while i < len(lines):
+                line = lines[i].strip()
+                lu_match = re.match(r'/dev/r?dsk/(c\d+t([0-9A-Fa-f]+)d\d+)s\d+', line)
+                if lu_match:
+                    os_device = lu_match.group(1)
+                    target_id = lu_match.group(2).lower()
+
+                    # Extract path counts from the next lines
+                    total_paths = 0
+                    operational_paths = 0
+
+                    # Look ahead for path count lines
+                    if i + 1 < len(lines):
+                        total_match = re.search(r'Total Path Count:\s*(\d+)', lines[i+1])
+                        if total_match:
+                            total_paths = int(total_match.group(1))
+
+                    if i + 2 < len(lines):
+                        op_match = re.search(r'Operational Path Count:\s*(\d+)', lines[i+2])
+                        if op_match:
+                            operational_paths = int(op_match.group(1))
+
+                    # Try to parse the target ID as a WWN
+                    # In Solaris MPxIO, the target is often the full WWN (16 or 32 hex characters)
+                    if len(target_id) >= 16:  # WWN length in hex (16 or 32 chars)
+                        node_wwn = target_id
+                        # Create LUN entry
+                        # We'll use a default LUN of 0 since mpathadm doesn't always show it explicitly
+                        lun_hex = "0"
+                        lun_key = (node_wwn, lun_hex)
+
+                        if lun_key not in physical_luns:
+                            physical_luns[lun_key] = SANLun(
+                                node_wwn=node_wwn,
+                                lun_hex=lun_hex,
+                                lun_decimal=0,
+                                total_path_count=total_paths,
+                                operational_path_count=operational_paths
+                            )
+                        else:
+                            # Update path counts if not already set
+                            if physical_luns[lun_key].total_path_count == 0:
+                                physical_luns[lun_key].total_path_count = total_paths
+                            if physical_luns[lun_key].operational_path_count == 0:
+                                physical_luns[lun_key].operational_path_count = operational_paths
+
+                        if os_device not in physical_luns[lun_key].os_devices:
+                            physical_luns[lun_key].os_devices.append(os_device)
+
+                i += 1
+
+            # Parse individual LU detail files (mpathadm_show_lu_*.out)
+            for lu_file in mpathadm_dir.glob("mpathadm_show_lu_*.out"):
+                try:
+                    with open(lu_file, 'r', encoding='utf-8', errors='ignore') as f:
+                        lu_content = f.read()
+
+                    # Extract logical unit name
+                    lu_name_match = re.search(r'Logical Unit:\s*(/dev/r?dsk/(c\d+t([0-9A-Fa-f]+)d(\d+))s\d+)', lu_content)
+                    if lu_name_match:
+                        os_device = lu_name_match.group(2)
+                        target_id = lu_name_match.group(3).lower()
+                        lun_decimal = int(lu_name_match.group(4))
+
+                        if len(target_id) >= 16:  # WWN length in hex (16 or 32 chars)
+                            node_wwn = target_id
+                            lun_hex = format(lun_decimal, 'x')
+                            lun_key = (node_wwn, lun_hex)
+
+                            if lun_key not in physical_luns:
+                                physical_luns[lun_key] = SANLun(
+                                    node_wwn=node_wwn,
+                                    lun_hex=lun_hex,
+                                    lun_decimal=lun_decimal
+                                )
+
+                            lun = physical_luns[lun_key]
+                            if os_device not in lun.os_devices:
+                                lun.os_devices.append(os_device)
+
+                            # Extract vendor and product info
+                            vendor_match = re.search(r'Vendor:\s*(.+)', lu_content)
+                            if vendor_match and not lun.vendor:
+                                lun.vendor = vendor_match.group(1).strip()
+
+                            product_match = re.search(r'Product:\s*(.+)', lu_content)
+                            if product_match and not lun.product:
+                                lun.product = product_match.group(1).strip()
+
+                            # Parse paths - match each path block
+                            # Pattern matches: Initiator Port Name through Path State
+                            path_pattern = r'Initiator Port Name:\s*([0-9a-fA-F]+)\s+Target Port Name:\s*([0-9a-fA-F]+)\s+Logical Unit Number:\s*(\d+)'
+                            for path_match in re.finditer(path_pattern, lu_content):
+                                initiator_wwn = path_match.group(1).lower()
+                                target_wwn = path_match.group(2).lower()
+                                path_lun_decimal = int(path_match.group(3))
+
+                                # Update the LUN decimal if we found it from the path info
+                                if path_lun_decimal > 0 and lun.lun_decimal == 0:
+                                    lun.lun_decimal = path_lun_decimal
+                                    lun.lun_hex = format(path_lun_decimal, 'x')
+
+                                # Create FC path entry
+                                path = FCPath(
+                                    os_device=os_device,
+                                    logical_path=os_device,
+                                    physical_path="",
+                                    hba_device_path="",
+                                    target_port_wwn=target_wwn,
+                                    lun_hex=format(path_lun_decimal, 'x')
+                                )
+                                lun.paths.append(path)
+
+                except Exception:
+                    continue
+
+        except Exception:
+            pass
+
+        return physical_luns
+
     def parse_cfg_device_map(self) -> Dict[str, str]:
         """Parse ls-l_dev_cfg.out to map device paths to /dev/cfg/c# devices"""
         cfg_map = {}
@@ -2483,7 +3147,7 @@ class ExplorerParser:
         return device_map
 
     def parse_local_disks(self) -> List[LocalDisk]:
-        """Parse format.out to identify local (non-SAN) disks"""
+        """Parse format.out to identify all disks (local and SAN)"""
         local_disks = []
         format_file = self.bundle_path / "disks" / "format.out"
 
@@ -2506,43 +3170,84 @@ class ExplorerParser:
             line = line.strip()
 
             # Look for disk entry line
-            # Format: "0. c1t0d0 <LSILOGIC-LogicalVolume-3000 cyl 65533 alt 2 hd 32 sec 279>"
-            if re.match(r'^\d+\.\s+c\d+t\d+d\d+', line):
-                # Extract device name
-                match = re.match(r'^\d+\.\s+(c\d+t\d+d\d+)\s+<(.+?)>', line)
+            # Old format: "0. c1t0d0 <LSILOGIC-LogicalVolume-3000 cyl 65533 alt 2 hd 32 sec 279>"
+            # New format: "14. c0t624A9370373D9D61D86A482100022C67d0 <PURE-FlashArray-8888-300.00GB>"
+            # Match both short (c1t0d0) and WWN-based (c0t624A93...d0) device names
+            if re.match(r'^\d+\.\s+c\d+t[0-9A-Fa-f]+d\d+', line):
+                # Extract device name and disk info
+                match = re.match(r'^\d+\.\s+(c\d+t[0-9A-Fa-f]+d\d+)\s+<(.+?)>', line)
                 if match:
                     device_name = match.group(1)
                     disk_info = match.group(2)
 
-                    # Parse disk info: "LSILOGIC-LogicalVolume-3000 cyl 65533 alt 2 hd 32 sec 279"
-                    parts = disk_info.split()
-                    vendor_product = parts[0] if parts else ""
+                    # Try to parse size directly from format like "PURE-FlashArray-8888-200.00GB"
+                    size_match = re.search(r'(\d+\.?\d*)(GB|TB|MB)>', disk_info + '>')
+                    size_gb = 0
 
-                    # Split vendor-product-model by dashes
-                    vp_parts = vendor_product.split('-')
-                    vendor = vp_parts[0] if len(vp_parts) > 0 else ""
-                    product = vp_parts[1] if len(vp_parts) > 1 else ""
-                    model = vp_parts[2] if len(vp_parts) > 2 else ""
+                    if size_match:
+                        # New format with size directly specified
+                        size_value = float(size_match.group(1))
+                        size_unit = size_match.group(2)
 
-                    # Extract geometry
-                    cyl = heads = sec = 0
-                    for i, part in enumerate(parts):
-                        if part == 'cyl' and i + 1 < len(parts):
-                            cyl = int(parts[i + 1])
-                        elif part == 'hd' and i + 1 < len(parts):
-                            heads = int(parts[i + 1])
-                        elif part == 'sec' and i + 1 < len(parts):
-                            sec = int(parts[i + 1])
+                        if size_unit == 'TB':
+                            size_gb = size_value * 1024
+                        elif size_unit == 'GB':
+                            size_gb = size_value
+                        elif size_unit == 'MB':
+                            size_gb = size_value / 1024
 
-                    # Calculate size in GB (cyl * heads * sec * 512 bytes / 1024^3)
-                    size_gb = (cyl * heads * sec * 512) / (1024 ** 3) if cyl and heads and sec else 0
+                        # Parse vendor-product-model from the beginning
+                        info_parts = disk_info.split('-')
+                        vendor = info_parts[0] if len(info_parts) > 0 else ""
+                        product = info_parts[1] if len(info_parts) > 1 else ""
+                        # Model is everything between product and size
+                        model_parts = info_parts[2:-1] if len(info_parts) > 2 else []
+                        model = '-'.join(model_parts) if model_parts else ""
 
-                    # Determine if it's hardware RAID
+                        cyl = heads = sec = 0
+                    else:
+                        # Old format with geometry - parse it
+                        parts = disk_info.split()
+                        vendor_product = parts[0] if parts else ""
+
+                        # Split vendor-product-model by dashes
+                        vp_parts = vendor_product.split('-')
+                        vendor = vp_parts[0] if len(vp_parts) > 0 else ""
+                        product = vp_parts[1] if len(vp_parts) > 1 else ""
+                        model = vp_parts[2] if len(vp_parts) > 2 else ""
+
+                        # Extract geometry
+                        cyl = heads = sec = 0
+                        for i, part in enumerate(parts):
+                            if part == 'cyl' and i + 1 < len(parts):
+                                try:
+                                    cyl = int(parts[i + 1])
+                                except ValueError:
+                                    cyl = 0
+                            elif part == 'hd' and i + 1 < len(parts):
+                                try:
+                                    heads = int(parts[i + 1])
+                                except ValueError:
+                                    heads = 0
+                            elif part == 'sec' and i + 1 < len(parts):
+                                try:
+                                    sec = int(parts[i + 1])
+                                except ValueError:
+                                    sec = 0
+
+                        # Calculate size in GB (cyl * heads * sec * 512 bytes / 1024^3)
+                        size_gb = (cyl * heads * sec * 512) / (1024 ** 3) if cyl and heads and sec else 0
+
+                    # Determine if it's hardware RAID or SAN
                     is_hardware_raid = False
                     raid_type = "Unknown"
                     if 'LogicalVolume' in product or 'RAID' in product.upper():
                         is_hardware_raid = True
                         raid_type = f"Hardware RAID ({vendor})"
+                    elif vendor.upper() in ['PURE', 'EMC', 'NETAPP', 'HITACHI', '3PAR', 'HP', 'DELL']:
+                        raid_type = f"SAN ({vendor})"
+                    elif 'FlashArray' in product or 'SAN' in product.upper():
+                        raid_type = f"SAN ({vendor})"
 
                     current_disk = LocalDisk(
                         device_name=device_name,
@@ -2566,6 +3271,214 @@ class ExplorerParser:
 
         return local_disks
 
+    def parse_zpools(self) -> List[ZPool]:
+        """Parse ZFS pool information from zpool commands"""
+        zpools = []
+
+        # Parse zpool status for detailed pool information
+        zpool_status_file = self.bundle_path / "disks" / "zfs" / "zpool_status_-v.out"
+        if not zpool_status_file.exists():
+            return zpools
+
+        try:
+            with open(zpool_status_file, 'r', encoding='utf-8', errors='ignore') as f:
+                lines = f.readlines()
+
+            current_pool = None
+            in_config = False
+
+            for line in lines:
+                line_stripped = line.strip()
+
+                # Check for start of a pool section
+                if line.strip().startswith('pool:'):
+                    if current_pool:
+                        zpools.append(current_pool)
+                    pool_name = line.split(':', 1)[1].strip()
+                    current_pool = ZPool(name=pool_name)
+                    in_config = False
+                    continue
+
+                if not current_pool:
+                    continue
+
+                if line_stripped.startswith('id:'):
+                    current_pool.pool_id = line_stripped.split(':', 1)[1].strip()
+                elif line_stripped.startswith('state:'):
+                    state = line_stripped.split(':', 1)[1].strip()
+                    current_pool.state = state
+                    current_pool.health = state
+                elif line_stripped.startswith('scan:'):
+                    current_pool.scan_status = line_stripped.split(':', 1)[1].strip()
+                elif line_stripped.startswith('errors:'):
+                    current_pool.errors = line_stripped.split(':', 1)[1].strip()
+                elif line_stripped.startswith('config:'):
+                    in_config = True
+                elif in_config and '\t' in line:
+                    # Parse device lines in config section with proper hierarchy handling
+                    # Format: "	rpool                      ONLINE        0     0     0"
+                    #         "	  mirror-0                 ONLINE        0     0     0"
+                    #         "	    c0t0d0                 ONLINE        0     0     0"
+                    #         "	    c0t1d0                 ONLINE        0     0     0"
+
+                    # Count indentation to determine hierarchy level
+                    indent_count = len(line) - len(line.lstrip())
+                    parts = line.split()
+
+                    if len(parts) >= 2:
+                        device_name = parts[0]
+                        device_state = parts[1] if len(parts) > 1 else ""
+
+                        # Skip header row and pool name row
+                        if device_name == "NAME" or device_state == "STATE":
+                            continue
+
+                        # Skip the pool name line (first device line with lowest indent)
+                        if device_name == current_pool.name:
+                            continue
+
+                        read_err = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                        write_err = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+                        cksum_err = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+
+                        # Determine device type
+                        device_type = "disk"
+                        if "mirror" in device_name:
+                            device_type = "mirror"
+                        elif "raidz" in device_name:
+                            device_type = "raidz"
+                        elif "spare" in device_name:
+                            device_type = "spare"
+                        elif "log" in device_name:
+                            device_type = "log"
+                        elif "cache" in device_name:
+                            device_type = "cache"
+
+                        # Create device object
+                        device = ZPoolDevice(
+                            name=device_name,
+                            type=device_type,
+                            state=device_state,
+                            read_errors=read_err,
+                            write_errors=write_err,
+                            cksum_errors=cksum_err
+                        )
+
+                        # Determine if this is a TLD or a child device based on indentation
+                        # TLDs typically have fewer leading spaces than their children
+                        # If we see a TLD (mirror/raidz), track it as current TLD
+                        # If we see a disk after a TLD, add it to that TLD's devices list
+                        if device_type in ["mirror", "raidz", "spare", "log", "cache"]:
+                            # This is a top-level device
+                            current_pool.devices.append(device)
+                        elif len(current_pool.devices) > 0:
+                            # Check if last device is a mirror/raidz that could be parent
+                            last_device = current_pool.devices[-1]
+                            if last_device.type in ["mirror", "raidz"] and indent_count > 0:
+                                # This is a leaf vdev under the last TLD
+                                last_device.devices.append(device_name)
+                            else:
+                                # This is a standalone disk (no mirror/raidz parent)
+                                current_pool.devices.append(device)
+                        else:
+                            # First device and it's not a TLD - standalone disk
+                            current_pool.devices.append(device)
+
+            # Add the last pool
+            if current_pool:
+                zpools.append(current_pool)
+
+            # Parse zpool list for capacity information
+            zpool_list_file = self.bundle_path / "disks" / "zfs" / "zpool_list.out"
+            if zpool_list_file.exists():
+                with open(zpool_list_file, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        if line.strip().startswith('NAME'):
+                            continue  # Skip header
+                        parts = line.split()
+                        if len(parts) >= 4:
+                            pool_name = parts[0]
+                            size_str = parts[1]
+                            alloc_str = parts[2]
+                            free_str = parts[3]
+                            cap_str = parts[4] if len(parts) > 4 else "0%"
+
+                            # Find matching pool
+                            for pool in zpools:
+                                if pool.name == pool_name:
+                                    pool.size_gb = self._parse_size_to_gb(size_str)
+                                    pool.allocated_gb = self._parse_size_to_gb(alloc_str)
+                                    pool.free_gb = self._parse_size_to_gb(free_str)
+                                    pool.capacity_pct = float(cap_str.rstrip('%'))
+                                    break
+
+        except Exception as e:
+            pass  # Return empty list on error
+
+        return zpools
+
+    def parse_zfs_datasets(self) -> List[ZFSDataset]:
+        """Parse ZFS datasets from zfs list command"""
+        datasets = []
+
+        zfs_list_file = self.bundle_path / "disks" / "zfs" / "zfs_list.out"
+        if not zfs_list_file.exists():
+            return datasets
+
+        try:
+            with open(zfs_list_file, 'r', encoding='utf-8', errors='ignore') as f:
+                for line in f:
+                    if line.strip().startswith('NAME'):
+                        continue  # Skip header
+
+                    parts = line.split()
+                    if len(parts) >= 4:
+                        name = parts[0]
+                        used_str = parts[1]
+                        avail_str = parts[2]
+                        refer_str = parts[3]
+                        mountpoint = parts[4] if len(parts) > 4 else "-"
+
+                        # Extract pool name (first component)
+                        pool_name = name.split('/')[0] if '/' in name else name
+
+                        # Determine if this is a filesystem or volume
+                        is_filesystem = mountpoint != "-"
+
+                        dataset = ZFSDataset(
+                            name=name,
+                            pool_name=pool_name,
+                            used_gb=self._parse_size_to_gb(used_str),
+                            available_gb=self._parse_size_to_gb(avail_str),
+                            referenced_gb=self._parse_size_to_gb(refer_str),
+                            mountpoint=mountpoint,
+                            is_filesystem=is_filesystem
+                        )
+                        datasets.append(dataset)
+
+        except Exception as e:
+            pass  # Return empty list on error
+
+        return datasets
+
+    def _parse_size_to_gb(self, size_str: str) -> float:
+        """Convert size string (e.g., '52.5G', '681G', '144K') to GB"""
+        size_str = size_str.upper().strip()
+
+        try:
+            if size_str.endswith('T'):
+                return float(size_str[:-1]) * 1024
+            elif size_str.endswith('G'):
+                return float(size_str[:-1])
+            elif size_str.endswith('M'):
+                return float(size_str[:-1]) / 1024
+            elif size_str.endswith('K'):
+                return float(size_str[:-1]) / (1024 * 1024)
+            else:
+                # Assume it's in bytes if no suffix
+                return float(size_str) / (1024 ** 3)
+        except (ValueError, IndexError):
+            return 0.0
 
 
 class HealthAnalyzer:
@@ -2981,10 +3894,6 @@ class HealthAnalyzer:
         self.vxvm_disk_groups = self.parser.parse_vxvm_detailed_hierarchy()
         print(f"  Found {len(self.vxvm_disk_groups)} disk group(s)")
 
-        print("Parsing VCS resource groups...")
-        vcs_resource_groups = self.parser.parse_vcs_resource_groups()
-        print(f"  Found {len(vcs_resource_groups)} VCS resource group(s)")
-
         print("Parsing FC HBA link errors...")
         self.hba_errors = self.parser.parse_hba_link_errors()
         print(f"  Found {len(self.hba_errors)} HBA error entry/entries")
@@ -3022,6 +3931,30 @@ class HealthAnalyzer:
         print("Parsing SAN LUN mapping from luxadm...")
         physical_luns_dict = self.parser.parse_luns_from_luxadm()
         print(f"  Found {len(physical_luns_dict)} physical LUN(s) from luxadm")
+
+        print("Parsing Solaris native multipathing (mpathadm)...")
+        solaris_mp_luns = self.parser.parse_solaris_multipath()
+        print(f"  Found {len(solaris_mp_luns)} physical LUN(s) from mpathadm")
+
+        # Merge Solaris multipathing LUNs with luxadm LUNs
+        for lun_key, mp_lun in solaris_mp_luns.items():
+            if lun_key in physical_luns_dict:
+                # Merge paths from both sources
+                existing_lun = physical_luns_dict[lun_key]
+                for path in mp_lun.paths:
+                    if path not in existing_lun.paths:
+                        existing_lun.paths.append(path)
+                for os_dev in mp_lun.os_devices:
+                    if os_dev not in existing_lun.os_devices:
+                        existing_lun.os_devices.append(os_dev)
+                # Use vendor/product from mpathadm if not already set
+                if not existing_lun.vendor and mp_lun.vendor:
+                    existing_lun.vendor = mp_lun.vendor
+                if not existing_lun.product and mp_lun.product:
+                    existing_lun.product = mp_lun.product
+            else:
+                # Add new LUN from mpathadm
+                physical_luns_dict[lun_key] = mp_lun
 
         print("Enriching LUN information from format output...")
         san_luns = self.parser.enrich_luns_from_format(physical_luns_dict)
@@ -3080,9 +4013,24 @@ class HealthAnalyzer:
         packages = self.parser.parse_packages()
         print(f"  Found {len(packages)} installed package(s)")
 
+        print("Parsing LDOM configuration...")
+        ldoms = self.parser.parse_ldoms()
+        print(f"  Found {len(ldoms)} LDOM(s)")
+
         print("Parsing zone configuration...")
         zones = self.parser.parse_zones()
         print(f"  Found {len(zones)} zone(s)")
+
+        # Link zones to their parent LDOMs
+        # For SPARC systems with LDOMs, zones typically run inside LDOMs
+        # The global zone in the primary LDOM can see all zones across all LDOMs
+        # We'll assume zones belong to the primary LDOM if we can't determine otherwise
+        if ldoms and zones:
+            primary_ldom = next((ldom for ldom in ldoms if ldom.is_primary), None)
+            if primary_ldom:
+                for zone in zones:
+                    if not zone.parent_ldom:
+                        zone.parent_ldom = primary_ldom.name
 
         print("Generating health issues...")
         all_issues = []
@@ -3105,11 +4053,11 @@ class HealthAnalyzer:
             disk_analyses=disk_analyses,
             storage_topology=storage_topology,
             network_interfaces=network_interfaces,
+            ldoms=ldoms,
             zones=zones,
             performance_metrics=performance_metrics,
             security_events=security_events,
             packages=packages,
-            vcs_resource_groups=vcs_resource_groups,
             bundle_path=str(self.parser.bundle_path)
         )
 
